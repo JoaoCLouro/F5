@@ -219,8 +219,37 @@ pub fn parse_args() -> Result<Command, SyncerError> {
                 dry_run,
                 debounce,
             })
-        },
-        _ => todo!("Hadle later");
+        }
+
+        Command::ServerInit { dry_run, verbose } => {
+            todo!(
+                "Validate server unexistance,
+                Initilize de server if the case",
+            )
+        }
+
+        Command::ServerDrop { dry_run } => {
+            todo!(
+                "Validate server existance,
+                drop the server"
+            )
+        }
+
+        Command::ClientInit { dry_run, verbose } => {
+            todo!(
+                "Validate client server unexistance,
+                Create and initialize config files,
+                Initialize the client server"
+            )
+        }
+
+        Command::ClientDrop { dry_run } => {
+            todo!(
+                "Vaidate client server existance,
+                Clean, not delete, useless config files,
+                Drop the server"
+            )
+        }
     }
 }
 

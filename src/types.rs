@@ -90,10 +90,24 @@ pub enum SyncerError {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     ServerInit {
-        // Empty on porpuse
+        #[arg(short, long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        verbose: bool,
     },
     ClientInit {
-        // Empty on porpuse
+        #[arg(short, long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    ServerDrop {
+        #[arg(short, long)]
+        dry_run: bool,
+    },
+    ClientDrop {
+        #[arg(short, long)]
+        dry_run: bool,
     },
 
     Watch {
