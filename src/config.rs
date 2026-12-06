@@ -219,7 +219,8 @@ pub fn parse_args() -> Result<Command, SyncerError> {
                 dry_run,
                 debounce,
             })
-        }
+        },
+        _ => todo!("Hadle later");
     }
 }
 

@@ -89,6 +89,13 @@ pub enum SyncerError {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    ServerInit {
+        // Empty on porpuse
+    },
+    ClientInit {
+        // Empty on porpuse
+    },
+
     Watch {
         source: PathBuf,
         destination: PathBuf,
