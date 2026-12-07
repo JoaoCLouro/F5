@@ -3,6 +3,8 @@
 A high-performance, multi-threaded bidirectional file synchronization engine built in Rust.
 Currently in development to support non-local synchronozation.
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE.txt)
+
 ## Features
 
 * **Bidirectional Synchronization:** Accurately detects and reconciles changes originating from either the source or destination directory.
@@ -143,7 +145,3 @@ Now that systemd is managing your engine, you use the standard `systemctl` comma
   ```
 
 This setup guarantees your daemon will quietly spin up every time you log into your desktop environment, faithfully tracking state and resolving conflicts in the background.
-
-## License
-
-MIT
