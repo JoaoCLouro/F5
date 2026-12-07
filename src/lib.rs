@@ -1,5 +1,6 @@
+pub mod cli;
 pub mod client;
-pub mod config; // new cli
+pub mod client_config; // new cli
 pub mod conflict; // conflict handler
 pub mod executor;
 pub mod index;

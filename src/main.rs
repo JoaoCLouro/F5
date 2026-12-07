@@ -1,11 +1,11 @@
 use file_syncer::{
-    config, executor, index, planner, server, state,
+    cli, client_config, executor, index, planner, server, state,
     types::{Command, SyncerError},
     watcher::DirectoryWatcher,
 };
 
 fn main() {
-    let cli_command = config::parse_args();
+    let cli_command = cli::parse_args();
 
     todo!("Introduce logic to start server or start client at request");
     todo!(
