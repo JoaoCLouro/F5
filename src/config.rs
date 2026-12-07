@@ -222,33 +222,35 @@ pub fn parse_args() -> Result<Command, SyncerError> {
         }
 
         Command::ServerInit { dry_run, verbose } => {
-            todo!(
-                "Validate server unexistance,
-                Initilize de server if the case",
-            )
+            if verbose {
+                println!("Server Running");
+            }
+            if dry_run {
+                println!("[DRY RUN MODE ON]");
+            }
+
+            Ok(Command::ServerInit { dry_run, verbose })
         }
 
         Command::ServerDrop { dry_run } => {
-            todo!(
-                "Validate server existance,
-                drop the server"
-            )
+            println!("[DRY MODE RUNNING]");
+            Ok(Command::ServerDrop { dry_run })
         }
 
         Command::ClientInit { dry_run, verbose } => {
-            todo!(
-                "Validate client server unexistance,
-                Create and initialize config files,
-                Initialize the client server"
-            )
+            if verbose {
+                println!("Server Running");
+            }
+            if dry_run {
+                println!("[DRY RUN MODE ON]");
+            }
+
+            Ok(Command::ClientInit { dry_run, verbose })
         }
 
         Command::ClientDrop { dry_run } => {
-            todo!(
-                "Vaidate client server existance,
-                Clean, not delete, useless config files,
-                Drop the server"
-            )
+            println!("[DRY MODE RUNNING]");
+            Ok(Command::ClientDrop { dry_run })
         }
     }
 }
