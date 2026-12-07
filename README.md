@@ -1,6 +1,7 @@
 # File Syncer
 
 A high-performance, multi-threaded bidirectional file synchronization engine built in Rust.
+Currently in development to support non-local synchronozation.
 
 ## Features
 
@@ -13,14 +14,6 @@ A high-performance, multi-threaded bidirectional file synchronization engine bui
 * **Dry-Run Support:** Preview path resolution and synchronization steps safely without touching disk.
 * **Systemd Integration:** Includes a deployment script to run the engine as a resilient background daemon.
 
-## Built With (Crates & Dependencies)
-
-* **[`sled`](https://crates.io/crates/sled):** Embedded B-Tree database for fast, durable state storage.
-* **[`notify`](https://crates.io/crates/notify):** Cross-platform filesystem event monitoring.
-* **[`clap`](https://crates.io/crates/clap):** Command-line argument parsing and derive macros.
-* **[`tempfile`](https://crates.io/crates/tempfile):** Isolated temporary directory handling for safe testing.
-* **[`thiserror`](https://crates.io/crates/thiserror):** Convenient derive macro for error handling.
-
 ## Installation
 
 ### Option 1: Background Daemon (Recommended for Linux)
@@ -28,7 +21,7 @@ A high-performance, multi-threaded bidirectional file synchronization engine bui
 Download the latest release binary and configure it to run automatically on boot via a systemd user service.
 
 ```bash
-curl -LO https://github.com/yourusername/file-syncer/releases/download/v1.0.0/file-syncer-1.0.0-linux-x86_64.tar.gz
+curl -LO https://github.com/JoaoCLouro/file-syncer/releases/download/v1.0.0/file-syncer-1.0.0-linux-x86_64.tar.gz
 tar -xzf file-syncer-1.0.0-linux-x86_64.tar.gz
 cd file-syncer-1.0.0
 chmod +x install.sh
@@ -40,7 +33,7 @@ chmod +x install.sh
 Build the release binary directly with Cargo:
 
 ```bash
-curl -LO https://github.com/yourusername/file-syncer/archive/refs/tags/v1.0.0.tar.gz
+curl -LO https://github.com/JoaoCLouro/file-syncer/archive/refs/tags/v1.0.0.tar.gz
 tar -xzf v1.0.0.tar.gz
 cd file-syncer-1.0.0
 cargo build --release
@@ -50,16 +43,43 @@ The optimized production executable will be placed in `target/release/file-synce
 
 ## Usage
 
+### Cross-machine synchronization
+
+For synchronization across different machines you need to initialize clients on both machines:
+
+```bash
+file-syncer clientinit --config-path ~/.config/file-syncer/config.toml
+```
+
+At this point you require a server also to intersept your requests. You can use on of the machines as the server or a totally different machine. **Currently no serverless mode is implemented!!!**
+
+```bash
+file-syncer serverinit
+```
+
+At this point your usage is simmilar to the local mode. You just need to specify a target folder/file and provide the hash returned/displayed at the each machine as the key to direct synchronization as the destination path. **If a real path is provided local synchronization is assumed to be the mode in use!!!**
+
+To finally clean/kill all servers/clients you just need to run:
+
+```bash
+# On the client:
+file-syncer clientdrop
+# On the server:
+file-syncer serverdrop
+```
+
+### Locally
+
 Basic live synchronization using the daemon watcher:
 
 ```bash
-./target/release/file-syncer watch /path/to/source /path/to/dest --config-path ~/.config/file-syncer/config.toml
+file-syncer watch /path/to/source /path/to/dest --config-path ~/.config/file-syncer/config.toml
 ```
 
 Run a dry run with verbose execution logging:
 
 ```bash
-./target/release/file-syncer watch /path/to/source /path/to/dest --verbose --dry-run
+file-syncer watch /path/to/source /path/to/dest --verbose --dry-run
 ```
 
 ## CLI Options
@@ -78,60 +98,6 @@ Run a dry run with verbose execution logging:
 
 The included `install.sh` script automates a production-ready Linux setup:
 
-```bash
-#!/bin/bash
-
-# Exit on any error
-set -e
-
-echo "Building release binary..."
-cargo build --release
-
-# 1. Install the binary to your local path
-INSTALL_DIR="$HOME/.local/bin"
-mkdir -p "$INSTALL_DIR"
-cp target/release/file-syncer "$INSTALL_DIR/"
-echo "Binary installed to $INSTALL_DIR/file-syncer"
-
-# 2. Define your sync directories and config (Modify these as needed!)
-SOURCE_DIR="$HOME/sync_source"
-DEST_DIR="$HOME/sync_dest"
-CONFIG_PATH="$HOME/.config/file-syncer/config.toml"
-
-# Ensure directories exist
-mkdir -p "$SOURCE_DIR" "$DEST_DIR" "$(dirname "$CONFIG_PATH")"
-
-# 3. Create the systemd user service file
-SERVICE_DIR="$HOME/.config/systemd/user"
-SERVICE_FILE="$SERVICE_DIR/file-syncer.service"
-
-mkdir -p "$SERVICE_DIR"
-
-cat > "$SERVICE_FILE" << EOF
-[Unit]
-Description=File Synchronizer Daemon
-After=network.target
-
-[Service]
-Type=simple
-# Execute the binary from your local bin
-ExecStart=$INSTALL_DIR/file-syncer watch $SOURCE_DIR $DEST_DIR --config-path $CONFIG_PATH
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-EOF
-
-echo "Systemd service created at $SERVICE_FILE"
-
-# 4. Reload systemd and enable the service
-systemctl --user daemon-reload
-systemctl --user enable --now file-syncer.service
-
-echo "Installation complete! The daemon is now running in the background."
-```
-
 ### How to Use It
 
 1. Make the script executable:
@@ -146,7 +112,7 @@ echo "Installation complete! The daemon is now running in the background."
    ./install.sh
    ```
 
-Because we copied the binary to `~/.local/bin/`, you can also now type `file-syncer` anywhere in your terminal if you ever want to run a manual command or a dry run without using the daemon. (Note: Ensure `~/.local/bin` is in your shell's `$PATH`.)
+After running this script you can also now type `file-syncer` anywhere in your terminal if you ever want to run a manual command or a dry run without using the daemon. (Note: Ensure `~/.local/bin` is in your shell's `$PATH`.)
 
 ### Managing Your Service
 
