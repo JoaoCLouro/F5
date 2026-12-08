@@ -1,8 +1,8 @@
 [package]
 name = "file-syncer"
-version = "1.0.0"
-edition = "2024"
-authors = ["Joao Louro <joaocarrilholouro@gmail.com>"]
+version = "2.0.0"
+edition = "2026"
+authors = ["Joao Carrilho Louro"]
 description = "A fast, lightweight event-driven file synchronizer built in Rust."
 license = "MIT"
 readme = "README.md"
