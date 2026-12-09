@@ -4,12 +4,34 @@ use file_syncer::{
     watcher::DirectoryWatcher,
 };
 
-use std::io;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::{env, io, path::PathBuf};
 
 fn main() {
     let cli_command = cli::parse_args();
+    let (sock_path, lock_path) = runtime_paths();
 
-    todo!("Introduce logic to start server or start client at request");
+    match StdUnixStream::connect(&sock_path) {
+        // Daemon is already active: send the CLI request over UDS and exit
+        Ok(stream) => run_client(stream, cli_command),
+        // No daemon listening: acquire lock_path, detach daemon, then connect
+        Err(_) => bootstrap_daemon_and_run(&sock_path, &lock_path, cli_command),
+    }
+}
+
+fn runtime_paths() -> (PathBuf, PathBuf) {
+    let base_dir = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+
+    (
+        base_dir.join("file-syncer.sock"),
+        base_dir.join("file-syncer.lock"),
+    )
+}
+
+fn bootstrap_daemon_and_run(sock_path: &Path, lock_path: &Path, cli_cmd: Cli) -> io::Result<()> {
+    unimplemented!("Call `ensure_daemon_is_running` and then `run_daemon_runtime`");
 }
 
 /// Validates and ensures the daemon is already running
