@@ -13,6 +13,7 @@ struct Cli {
 
 /// Wire protocol sent from the CLI to the background daemon over UDS.
 #[derive(Debug, Archive, Serialize, Deserialize)]
+#[archive(check_bytes)]
 pub enum ControlRequest {
     Init {
         config_path: String,
@@ -30,6 +31,7 @@ pub enum ControlRequest {
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
+#[archive(check_bytes)]
 pub enum ControlResponse {
     Ok(String),
     Err(String),

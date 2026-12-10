@@ -85,6 +85,12 @@ pub enum SyncerError {
 
     #[error("Program Stopped")]
     Stop(()),
+
+    #[error("Daemon Error: {0}")]
+    Communication(String),
+
+    #[error("Daemon Error: {0}")]
+    Daemon(String),
 }
 
 #[derive(Debug, Clone, Subcommand)]

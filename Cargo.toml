@@ -27,6 +27,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 hex = "0.4.3"
+daemon = "0.0.8"
+fs4 = "1.1.1"
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3.34"
+bytes = "1.12.2"
 [dev-dependencies]
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

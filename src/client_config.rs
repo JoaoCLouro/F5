@@ -91,8 +91,8 @@ pub fn build_runtime(cli: Command, toml: TomlConfig) -> Result<RuntimeConfig, Sy
             debounce,
             config_path: _,
         } => Ok(RuntimeConfig {
-            source,
-            destination,
+            source: source.into(),
+            destination: destination.into(),
             verbose,
             dry_run,
             debounce,
