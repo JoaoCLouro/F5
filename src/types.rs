@@ -89,32 +89,20 @@ pub enum SyncerError {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    ServerInit {
-        #[arg(short, long)]
-        dry_run: bool,
-        #[arg(short, long)]
-        verbose: bool,
-    },
-    ClientInit {
-        #[arg(short, long)]
-        dry_run: bool,
+    Init {
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
         #[arg(short, long)]
         verbose: bool,
-    },
-    ServerDrop {
-        #[arg(short, long)]
-        dry_run: bool,
-    },
-    ClientDrop {
-        #[arg(short, long)]
+        #[arg(long)]
         dry_run: bool,
     },
 
     Watch {
-        source: PathBuf,
-        destination: PathBuf,
+        source: String,
+        destination: String,
         #[arg(long, default_value = "config.toml")]
-        config_path: PathBuf,
+        config_path: String,
         #[arg(short, long)]
         verbose: bool,
         #[arg(long)]
@@ -123,41 +111,8 @@ pub enum Command {
         debounce: u64,
     },
 
-    // New feats
-    StopSpecific {
-        source: PathBuf,
-        destination: PathBuf,
-        #[arg(long, default_value = "config.toml")]
-        config_path: PathBuf,
-        #[arg(short, long)]
-        verbose: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, default_value = "500")]
-        debounce: u64,
-    },
-
-    StopAllFrom {
-        source: PathBuf,
-        #[arg(long, default_value = "config.toml")]
-        config_path: PathBuf,
-        #[arg(short, long)]
-        verbose: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, default_value = "500")]
-        debounce: u64,
-    },
-
-    StopAllTo {
-        destination: PathBuf,
-        #[arg(long, default_value = "config.toml")]
-        config_path: PathBuf,
-        #[arg(short, long)]
-        verbose: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, default_value = "500")]
-        debounce: u64,
+    Stop {
+        source: Option<String>,
+        destination: Option<String>,
     },
 }

@@ -5,7 +5,10 @@ use file_syncer::{
 };
 
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::{env, io, path::PathBuf};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+};
 
 fn main() {
     let cli_command = cli::parse_args();
