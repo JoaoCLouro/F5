@@ -10,7 +10,6 @@ repository = "https://github.com/JoaoCLouro/file-syncer"
 
 [dependencies]
 clap = { version = "4.6.6", features = ["derive"] }
-ctrlc = "3.5.2"
 notify = "8.2.0"
 sha2 = "0.10.0"
 sled = "0.34.7"
@@ -20,15 +19,12 @@ rkyv = { version = "0.7", features = ["validation"] }
 toml = "0.8"
 dotenv = "0.15.0"
 axum = "0.8.9"
-tokio = {version = "1.54.1", features = ["rt-multi-thread", "net", "macros"]}
+tokio = {version = "1.54.1", features = ["full"]}
 dashmap = "6.2.1"
 local-ip-address = "0.6.13"
 serde = { version = "1.0.229", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-hex = "0.4.3"
-daemon = "0.0.8"
-fs4 = "1.1.1"
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3.34"
 bytes = "1.12.2"
