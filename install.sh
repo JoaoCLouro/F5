@@ -9,6 +9,7 @@ cargo build --release
 # =============
 # Installation
 # =============
+
 INSTALL_DIR="$HOME/.local/bin"
 mkdir -p "$INSTALL_DIR"
 cp target/release/f5 "$INSTALL_DIR/"
@@ -20,6 +21,7 @@ mkdir -p "$(dirname "$CONFIG_PATH")"
 # =============================
 # Daemon Service Creation Init
 # =============================
+
 SERVICE_DIR="$HOME/.config/systemd/user"
 SERVICE_FILE="$SERVICE_DIR/f5.service"
 # exports the service files path as a env variable to be accessable in the program

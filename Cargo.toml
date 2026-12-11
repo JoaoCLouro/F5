@@ -1,5 +1,5 @@
 [package]
-name = "file-syncer"
+name = "f5"
 version = "2.0.0"
 edition = "2024"
 authors = ["Joao Carrilho Louro"]
