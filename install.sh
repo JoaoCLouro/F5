@@ -6,23 +6,24 @@ set -e
 echo "Building release binary..."
 cargo build --release
 
-# 1. Install the binary to your local path
+# =============
+# Installation
+# =============
 INSTALL_DIR="$HOME/.local/bin"
 mkdir -p "$INSTALL_DIR"
-cp target/release/file-syncer "$INSTALL_DIR/"
-echo "Binary installed to $INSTALL_DIR/file-syncer"
+cp target/release/f5 "$INSTALL_DIR/"
+echo "Binary installed to $INSTALL_DIR/f5"
 
-# 2. Define your sync directories and config (Modify these as needed!)
-SOURCE_DIR="$HOME/sync_source"
-DEST_DIR="$HOME/sync_dest"
-CONFIG_PATH="$HOME/.config/file-syncer/config.toml"
+CONFIG_PATH="$HOME/.config/f5/config.toml"
+mkdir -p "$(dirname "$CONFIG_PATH")"
 
-# Ensure directories exist
-mkdir -p "$SOURCE_DIR" "$DEST_DIR" "$(dirname "$CONFIG_PATH")"
-
-# 3. Create the systemd user service file
+# =============================
+# Daemon Service Creation Init
+# =============================
 SERVICE_DIR="$HOME/.config/systemd/user"
-SERVICE_FILE="$SERVICE_DIR/file-syncer.service"
+SERVICE_FILE="$SERVICE_DIR/f5.service"
+# exports the service files path as a env variable to be accessable in the program
+export SERVICE_FILE
 
 mkdir -p "$SERVICE_DIR"
 
@@ -34,7 +35,7 @@ After=network.target
 [Service]
 Type=simple
 # Execute the binary from your local bin
-ExecStart=$INSTALL_DIR/file-syncer watch $SOURCE_DIR $DEST_DIR --config-path $CONFIG_PATH --verbose
+ExecStart=$INSTALL_DIR/f5 watch $SOURCE_DIR $DEST_DIR --config-path $CONFIG_PATH --verbose
 Restart=on-failure
 RestartSec=5
 
@@ -44,8 +45,8 @@ EOF
 
 echo "Systemd service created at $SERVICE_FILE"
 
-# 4. Reload systemd and enable the service
+# Reload systemd and enable the service
 systemctl --user daemon-reload
-systemctl --user enable --now file-syncer.service
+systemctl --user enable --now f5.service
 
 echo "Installation complete! The daemon is now running in the background."
