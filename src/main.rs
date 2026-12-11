@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use file_syncer::{
+use f5::{
     cli::{self, ControlRequest, ControlResponse},
     daemon,
     types::{Command, SyncerError},
@@ -35,8 +35,8 @@ fn main() -> ExitCode {
 fn run() -> Result<(), SyncerError> {
     let (sock_path, lock_path) = runtime_paths()?;
 
-    // Check F5_DAEMON before clap parses CLI args (the spawned daemon receives no subcommand)
-    if env::var_os("F5_DAEMON").is_some() {
+    // Check SERVICE_FILE before clap parses CLI args (the spawned daemon receives no subcommand)
+    if env::var_os("SERVICE_FILE").is_some() {
         return daemon::run(&sock_path, &lock_path);
     }
 
@@ -84,16 +84,13 @@ fn runtime_paths() -> Result<(PathBuf, PathBuf), SyncerError> {
         _ => private_fallback_dir()?,
     };
 
-    Ok((
-        base_dir.join("file-syncer.sock"),
-        base_dir.join("file-syncer.lock"),
-    ))
+    Ok((base_dir.join("f5.sock"), base_dir.join("f5.lock")))
 }
 
 fn private_fallback_dir() -> Result<PathBuf, SyncerError> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    let dir = env::temp_dir().join(format!("file-syncer-{uid}"));
+    let dir = env::temp_dir().join(format!("f5-{uid}"));
 
     match DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
@@ -128,7 +125,10 @@ fn private_fallback_dir() -> Result<PathBuf, SyncerError> {
 fn ensure_daemon_is_running(sock_path: &Path) -> Result<StdUnixStream, SyncerError> {
     let exe = env::current_exe()?;
     std::process::Command::new(exe)
-        .env("F5_DAEMON", "1")
+        .env(
+            "SERVICE_FILE",
+            format!("{:?}/.config/systemd/user/f5.service", env::var_os("HOME")),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

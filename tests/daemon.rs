@@ -9,7 +9,7 @@
 //!   tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 
 use bytes::Bytes;
-use file_syncer::{
+use f5::{
     cli::{ControlRequest, ControlResponse},
     daemon,
 };
@@ -56,7 +56,12 @@ impl Harness {
         let lock = dir.path().join("t.lock");
         let handle = spawn_daemon(sock.clone(), lock.clone());
         wait_for_socket(&sock);
-        Harness { _dir: dir, sock, lock, handle: Some(handle) }
+        Harness {
+            _dir: dir,
+            sock,
+            lock,
+            handle: Some(handle),
+        }
     }
 
     async fn client(&self) -> Client {
@@ -68,7 +73,11 @@ impl Harness {
     async fn shutdown(&mut self) -> bool {
         let mut c = self.client().await;
         request(&mut c, &stop_all()).await;
-        self.handle.take().unwrap().join().expect("daemon thread panicked")
+        self.handle
+            .take()
+            .unwrap()
+            .join()
+            .expect("daemon thread panicked")
     }
 }
 
@@ -105,11 +114,16 @@ fn err_msg(resp: ControlResponse) -> String {
 }
 
 fn init(path: &str) -> ControlRequest {
-    ControlRequest::Init { config_path: path.to_string() }
+    ControlRequest::Init {
+        config_path: path.to_string(),
+    }
 }
 
 fn stop_all() -> ControlRequest {
-    ControlRequest::Stop { source: None, destination: None }
+    ControlRequest::Stop {
+        source: None,
+        destination: None,
+    }
 }
 
 // NOTE: ControlRequest::Watch has fields I can't see (there is a `..` in the
@@ -171,8 +185,14 @@ async fn stop_with_no_args_shuts_down_and_cleans_up() {
     // The server closes this connection right after replying.
     assert!(c.next().await.is_none());
 
-    assert!(h.handle.take().unwrap().join().expect("panicked"), "run() should return Ok");
-    assert!(!h.sock.exists(), "socket file must be removed on graceful exit");
+    assert!(
+        h.handle.take().unwrap().join().expect("panicked"),
+        "run() should return Ok"
+    );
+    assert!(
+        !h.sock.exists(),
+        "socket file must be removed on graceful exit"
+    );
 }
 
 #[tokio::test]
@@ -201,7 +221,9 @@ async fn garbage_payload_gets_an_error_reply_and_connection_stays_usable() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
-    c.send(Bytes::from_static(b"definitely not rkyv")).await.unwrap();
+    c.send(Bytes::from_static(b"definitely not rkyv"))
+        .await
+        .unwrap();
     let frame = c.next().await.expect("expected an error reply").unwrap();
     let msg = err_msg(decode_response(&frame));
     assert!(msg.contains("Invalid request"), "got: {msg}");
@@ -221,7 +243,9 @@ async fn oversized_frame_is_rejected_without_hurting_the_daemon() {
     let stream = UnixStream::connect(&h.sock).await.unwrap();
     let mut big = Framed::new(stream, LengthDelimitedCodec::new());
     // The send itself may fail if the daemon hangs up first; that is fine.
-    let _ = big.send(Bytes::from(vec![0u8; daemon::MAX_FRAME_LEN + 1])).await;
+    let _ = big
+        .send(Bytes::from(vec![0u8; daemon::MAX_FRAME_LEN + 1]))
+        .await;
 
     let reply = tokio::time::timeout(Duration::from_secs(2), big.next())
         .await
@@ -334,7 +358,11 @@ async fn socket_and_lock_are_owner_only() {
     let sock_mode = std::fs::metadata(&h.sock).unwrap().permissions().mode() & 0o777;
     let lock_mode = std::fs::metadata(&h.lock).unwrap().permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o600);
-    assert_eq!(lock_mode & 0o077, 0, "lockfile must not be group/world accessible");
+    assert_eq!(
+        lock_mode & 0o077,
+        0,
+        "lockfile must not be group/world accessible"
+    );
 
     assert!(h.shutdown().await);
 }
@@ -346,7 +374,10 @@ fn unusable_lock_path_returns_error() {
     let lock = dir.path().join("no-such-dir").join("t.lock");
 
     assert!(daemon::run(&sock, &lock).is_err());
-    assert!(!sock.exists(), "must not touch the socket if the lock failed");
+    assert!(
+        !sock.exists(),
+        "must not touch the socket if the lock failed"
+    );
 }
 
 #[test]
