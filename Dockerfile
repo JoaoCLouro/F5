@@ -14,4 +14,4 @@ FROM build AS client
 ENV MAX_RAM=${MAX_RAM:-2}
 USER client
 EXPOSE 1467
-CMD["client"]
+CMD ["client"]

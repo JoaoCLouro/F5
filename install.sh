@@ -29,6 +29,8 @@ export SERVICE_FILE
 
 mkdir -p "$SERVICE_DIR"
 
+# Only creates the service file if not existant
+if [[!(-a "$SERVICE_FILE")]] then
 cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=File Synchronizer Daemon
@@ -36,8 +38,8 @@ After=network.target
 
 [Service]
 Type=simple
-# Execute the binary from your local bin
-ExecStart=$INSTALL_DIR/f5 watch $SOURCE_DIR $DEST_DIR --config-path $CONFIG_PATH --verbose
+# Initialize a client from the binary from your local bin
+ExecStart=$INSTALL_DIR/f5 init
 Restart=on-failure
 RestartSec=5
 
@@ -46,6 +48,7 @@ WantedBy=default.target
 EOF
 
 echo "Systemd service created at $SERVICE_FILE"
+fi
 
 # Reload systemd and enable the service
 systemctl --user daemon-reload
