@@ -62,9 +62,9 @@ fn run() -> Result<(), SyncerError> {
         Err(e) => return Err(e.into()),
     };
 
-    match send_cli_request(stream, &request)
-        .map_err(|e| SyncerError::Communication(format!("Failed to communicate with daemon: {e}")))?
-    {
+    match send_cli_request(stream, &request).map_err(|e| {
+        SyncerError::Communication(format!("Failed to communicate with daemon: {e}"))
+    })? {
         ControlResponse::Ok(msg) => {
             println!("{msg}");
             Ok(())
@@ -108,7 +108,10 @@ fn private_fallback_dir() -> Result<PathBuf, SyncerError> {
 
     // symlink_metadata: a symlink planted by someone else must not pass as our directory
     let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
-        SyncerError::Daemon(format!("Failed to inspect runtime dir {}: {e}", dir.display()))
+        SyncerError::Daemon(format!(
+            "Failed to inspect runtime dir {}: {e}",
+            dir.display()
+        ))
     })?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(SyncerError::Daemon(format!(

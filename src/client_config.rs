@@ -102,7 +102,7 @@ pub fn build_runtime(cli: Command, toml: TomlConfig) -> Result<RuntimeConfig, Sy
 
         _ => {
             return Err(SyncerError::UnsupportedCommand(
-                ("Command Config Not Buildable").to_string(),
+                ("Command Not Buildable").to_string(),
             ));
         }
     }

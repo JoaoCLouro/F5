@@ -144,7 +144,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
             Some(raw_event) = fs_rx.recv() => {
                 // TODO: debounce -> diff against snapshot DB -> send update to server/destination.
                 // Must not panic: that would take the whole daemon down.
-                eprintln!("Ignoring filesystem event (pipeline not implemented yet): {raw_event}");
+                unimplemented!("Ignoring filesystem event (pipeline not implemented yet): {raw_event}");
             }
 
             // 3. Shutdown triggered by `syncer stop` (with no args) or a signal
