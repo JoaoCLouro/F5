@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -110,7 +110,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
     // UDS listener
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| SyncerError::Daemon(format!("Failed to bind UDS: {e}")))?;
-    // Only the owning user may connect (defense in depth; the parent dir is private too)
+    // Only the owning user may connect
     std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| SyncerError::Daemon(format!("Failed to restrict socket permissions: {e}")))?;
 
@@ -180,10 +180,7 @@ async fn send_response(
     Ok(())
 }
 
-async fn handle_client(
-    stream: UnixStream,
-    shutdown_tx: mpsc::Sender<()>,
-) -> Result<(), BoxError> {
+async fn handle_client(stream: UnixStream, shutdown_tx: mpsc::Sender<()>) -> Result<(), BoxError> {
     // Length-delimited frames let one connection carry several request/response
     // pairs. Each frame is one serialized `ControlRequest` or `ControlResponse`,
     // limited to MAX_FRAME_LEN bytes.
