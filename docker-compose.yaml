@@ -20,7 +20,7 @@ services:
       PORT: ${SERVER_PORT:-8080}
       IP_ADD: ${IP_ADD:-https://localhost:${SERVER_PORT}:-8080}
 
-    mem_limit: ${MAX_MEM:-5}g
+    mem_limit: ${MAX_RAM:-5}g
     networks:
       - default
     read_only: true

@@ -145,3 +145,16 @@ Now that systemd is managing your engine, you use the standard `systemctl` comma
   ```
 
 This setup guarantees your daemon will quietly spin up every time you log into your desktop environment, faithfully tracking state and resolving conflicts in the background.
+
+
+## Settings
+
+You can manage some of the settings of this service via an `.env` file at the root of the project. Some of the allowed environment variables allowed are: 
+* `MAX_RAM`: Defines the max amount of ram allowed. Default for servers is 1gb and 2gb for clients. Can be used to control tighter environments where ram usage matters;
+* `TYPE`: Defines the type of user the machine running is. Either `client` or `server`. Defaults to `client` if invalid;
+* `MODE`: Defines the mode of the run. Either `local` or `remote`. Defaults to `remote` as it is the broadest in utility. If local won't spin up any docker containers.
+
+The following are additional env vars you can configure. This are not necessary and can sometimes break connections if not rewired properly at startup between both connection nodes:
+* SERVER_PORT: Used to define what port is used for servers. Must be used with care as it can mess up prestablished connections;
+* CLIENT_PORT: Same as `SERVER_PORT` but for clients;
+* IP_ADD: Used to set the ip address of either a server or a connection node if you know their exact ip add. Can be usefull for healthcheck;
