@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use rkyv::{Deserialize, Infallible, check_archived_root};
+use rkyv::{rancor::Error as RkyvError, util::AlignedVec};
 use sha2::{Digest, Sha256};
 
 use super::super::{User, UserPool};
@@ -16,14 +16,12 @@ pub async fn create_user(
     State(pool): State<UserPool>,
     body: Bytes,
 ) -> Result<(StatusCode, String), StatusCode> {
-    // Validate the body received
-    let archive =
-        check_archived_root::<(User, User)>(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut aligned = AlignedVec::<16>::with_capacity(body.len());
+    aligned.extend_from_slice(&body);
 
-    // Deserialize the received content
-    let content: (User, User) = archive
-        .deserialize(&mut Infallible)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Validate and deserialize in one step
+    let content = rkyv::from_bytes::<(User, User), RkyvError>(&aligned)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     // Hatch the received bytes to create a new user on the user pool
     let digest = Sha256::digest(&body);

@@ -12,21 +12,18 @@ use server_routes::setup_routes;
 pub mod server_routes;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub struct User {
     pub net: NetInfo,
     pub path: String,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub struct NetInfo {
     pub ip: String,
     pub port: u16,
 }
 
 #[derive(Debug, Clone, Hash, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub struct RequestInfo {
     pub hash: String,
     pub event: EventLog,

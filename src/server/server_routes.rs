@@ -2,6 +2,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
+use rkyv::rancor::Error as RkyvError;
 
 use super::UserPool;
 use server_crud::*;
@@ -50,7 +51,7 @@ mod tests {
             test_user("127.0.0.1", 8001, "/src"),
             test_user("127.0.0.1", 8002, "/dest"),
         );
-        let payload = rkyv::to_bytes::<_, 256>(&pair).unwrap();
+        let payload = rkyv::to_bytes::<RkyvError>(&pair).unwrap();
 
         // Create the first pair on the pool
         // Expects a `CREATED` status code
@@ -98,7 +99,7 @@ mod tests {
             test_user("127.0.0.1", 8001, "/src"),
             test_user("127.0.0.1", 8002, "/dest"),
         );
-        let payload = rkyv::to_bytes::<_, 256>(&pair).unwrap();
+        let payload = rkyv::to_bytes::<RkyvError>(&pair).unwrap();
 
         // Create the first pair on the pool
         // Expects a `CREATED` status code

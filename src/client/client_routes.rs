@@ -19,6 +19,7 @@ mod test {
         body::Body,
         http::{Request, StatusCode},
     };
+    use rkyv::rancor::Error as RkyvError;
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
@@ -137,7 +138,7 @@ mod test {
             }],
         };
 
-        let payload = rkyv::to_bytes::<_, 256>(&request).unwrap();
+        let payload = rkyv::to_bytes::<RkyvError>(&request).unwrap();
 
         let response = app
             .clone()
@@ -166,7 +167,7 @@ mod test {
             }],
         };
 
-        let archived = rkyv::to_bytes::<_, 256>(&request).unwrap();
+        let archived = rkyv::to_bytes::<RkyvError>(&request).unwrap();
         // One leading byte shifts every address by 1, so the archive is misaligned
         let mut unaligned = Vec::with_capacity(archived.len() + 1);
         unaligned.push(0u8);

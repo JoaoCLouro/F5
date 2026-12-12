@@ -22,7 +22,6 @@ pub enum SyncAction {
 }
 
 #[derive(Debug, Clone, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
-#[archive(check_bytes)]
 pub struct FileMetaData {
     pub relative_path: String, // PathBuf conversion to string for serialization
     pub size: u64,
@@ -31,7 +30,6 @@ pub struct FileMetaData {
 }
 
 #[derive(Debug, Clone, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
-#[archive(check_bytes)]
 pub struct Alteration {
     pub file: String,
     pub line: u16,
@@ -39,7 +37,6 @@ pub struct Alteration {
 }
 
 #[derive(Debug, Clone, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
-#[archive(check_bytes)]
 pub struct EventLog {
     pub fmt: FileMetaData,
     pub altered_content: Vec<Alteration>,

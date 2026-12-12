@@ -2,7 +2,8 @@ use crate::cli::{ControlRequest, ControlResponse};
 use crate::types::SyncerError;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use rkyv::{AlignedVec, Deserialize, Infallible};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -143,7 +144,6 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
             // 2. Filesystem events emitted by watcher threads
             Some(raw_event) = fs_rx.recv() => {
                 // TODO: debounce -> diff against snapshot DB -> send update to server/destination.
-                // Must not panic: that would take the whole daemon down.
                 unimplemented!("Ignoring filesystem event (pipeline not implemented yet): {raw_event}");
             }
 
@@ -158,23 +158,17 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
 }
 
 fn decode_request(bytes: &[u8]) -> Result<ControlRequest, String> {
-    // rkyv needs aligned memory to validate and deserialize
-    let mut aligned = AlignedVec::with_capacity(bytes.len());
+    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
-    let archived = rkyv::check_archived_root::<ControlRequest>(&aligned)
-        .map_err(|e| format!("Invalid request archive: {e}"))?;
-    let req: ControlRequest = archived
-        .deserialize(&mut Infallible)
-        .map_err(|e| format!("Failed to deserialize request: {e}"))?;
-    Ok(req)
+    rkyv::from_bytes::<ControlRequest, RkyvError>(&aligned)
+        .map_err(|e| format!("Invalid request archive: {e}"))
 }
 
 async fn send_response(
     framed: &mut ControlFramed,
     response: &ControlResponse,
 ) -> Result<(), BoxError> {
-    // The 256 is rkyv's serializer scratch size, not a limit on the output.
-    let bytes = rkyv::to_bytes::<_, 256>(response)
+    let bytes = rkyv::to_bytes::<RkyvError>(response)
         .map_err(|e| format!("Failed to serialize response: {e}"))?;
     framed.send(Bytes::copy_from_slice(&bytes)).await?;
     Ok(())

@@ -14,7 +14,8 @@ use f5::{
     daemon,
 };
 use futures::{SinkExt, StreamExt};
-use rkyv::{AlignedVec, Deserialize, Infallible};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
@@ -82,14 +83,13 @@ impl Harness {
 }
 
 fn decode_response(frame: &[u8]) -> ControlResponse {
-    let mut aligned = AlignedVec::with_capacity(frame.len());
+    let mut aligned = AlignedVec::<16>::with_capacity(frame.len());
     aligned.extend_from_slice(frame);
-    let archived = rkyv::check_archived_root::<ControlResponse>(&aligned).unwrap();
-    archived.deserialize(&mut Infallible).unwrap()
+    rkyv::from_bytes::<ControlResponse, RkyvError>(&aligned).unwrap()
 }
 
 async fn request(client: &mut Client, req: &ControlRequest) -> ControlResponse {
-    let bytes = rkyv::to_bytes::<_, 256>(req).unwrap();
+    let bytes = rkyv::to_bytes::<RkyvError>(req).unwrap();
     client.send(Bytes::copy_from_slice(&bytes)).await.unwrap();
     let frame = client
         .next()

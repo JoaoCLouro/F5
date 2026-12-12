@@ -5,7 +5,8 @@ use f5::{
     types::{Command, SyncerError},
 };
 use futures::{SinkExt, StreamExt};
-use rkyv::{AlignedVec, Deserialize, Infallible};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use std::env;
 use std::fs::DirBuilder;
 use std::io::ErrorKind;
@@ -124,7 +125,7 @@ fn private_fallback_dir() -> Result<PathBuf, SyncerError> {
 /// Exclusivity is enforced inside `daemon::run` via the lockfile.
 fn ensure_daemon_is_running(sock_path: &Path) -> Result<StdUnixStream, SyncerError> {
     let exe = env::current_exe()?;
-    std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .env("F5_DAEMON", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -137,6 +138,13 @@ fn ensure_daemon_is_running(sock_path: &Path) -> Result<StdUnixStream, SyncerErr
         match StdUnixStream::connect(sock_path) {
             Ok(stream) => return Ok(stream),
             Err(_) if Instant::now() < deadline => {
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        return Err(SyncerError::Daemon(format!(
+                            "Daemon exited prematurely with {status}"
+                        )));
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
@@ -162,27 +170,22 @@ fn send_cli_request(
 
     rt.block_on(async move {
         let stream = TokioUnixStream::from_std(std_stream)?;
-        // Same codec (and frame limit) as the daemon
         let mut framed = Framed::new(stream, daemon::codec());
 
-        // Serialize with rkyv 0.7
-        let encoded = rkyv::to_bytes::<_, 256>(req)
+        let encoded = rkyv::to_bytes::<RkyvError>(req)
             .map_err(|e| format!("Failed to serialize request: {e}"))?;
         framed.send(Bytes::copy_from_slice(&encoded)).await?;
 
-        // Read frame into an AlignedVec before deserializing
-        // Required because rkyv requires aligned memory for deserialization
         let reply_bytes = framed
             .next()
             .await
             .ok_or("Daemon closed UDS connection before replying")??;
 
-        let mut aligned = AlignedVec::with_capacity(reply_bytes.len());
+        let mut aligned = AlignedVec::<16>::with_capacity(reply_bytes.len());
         aligned.extend_from_slice(&reply_bytes);
 
-        let archived = rkyv::check_archived_root::<ControlResponse>(&aligned)
+        let response = rkyv::from_bytes::<ControlResponse, RkyvError>(&aligned)
             .map_err(|e| format!("Invalid response archive: {e}"))?;
-        let response: ControlResponse = archived.deserialize(&mut Infallible)?;
 
         Ok(response)
     })

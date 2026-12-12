@@ -1,5 +1,7 @@
 use axum::{body::Bytes, extract::State, http::StatusCode};
-use rkyv::{AlignedVec, from_bytes};
+use rkyv::from_bytes;
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 
 use super::super::{AppState, RequestAction};
 
@@ -7,11 +9,11 @@ pub async fn load_request(State(state): State<AppState<RequestAction>>, body: By
     // Consumes the request body received
     // Requires alignment for rkyv serialization
     let request = if body.as_ptr().align_offset(16) == 0 {
-        from_bytes::<RequestAction>(&body)
+        from_bytes::<RequestAction, RkyvError>(&body)
     } else {
-        let mut aligned = AlignedVec::with_capacity(body.len());
+        let mut aligned = AlignedVec::<16>::with_capacity(body.len());
         aligned.extend_from_slice(&body);
-        from_bytes::<RequestAction>(&aligned)
+        from_bytes::<RequestAction, RkyvError>(&aligned)
     };
 
     let Ok(request) = request else {
@@ -21,7 +23,6 @@ pub async fn load_request(State(state): State<AppState<RequestAction>>, body: By
     state.requests.lock().unwrap().push_back(request);
     StatusCode::ACCEPTED
 }
-
 pub async fn send_request(State(state): State<AppState<RequestAction>>) -> StatusCode {
     // Fetches requests in a locked scope for mutex safety
     let next_req = state.requests.lock().unwrap().pop_back();

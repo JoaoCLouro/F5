@@ -11,7 +11,6 @@ pub mod client_routes;
 use client_routes::build_client;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub enum Action {
     Replace,
     Remove,
@@ -19,7 +18,6 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub struct Changes {
     line: u16,
     content: String,
@@ -27,7 +25,6 @@ pub struct Changes {
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
-#[archive(check_bytes)]
 pub struct RequestAction {
     path: String,
     actions: Vec<Changes>,
