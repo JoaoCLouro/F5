@@ -33,13 +33,15 @@ mkdir -p "$SERVICE_DIR"
 if [[!(-a "$SERVICE_FILE")]] then
 cat > "$SERVICE_FILE" << EOF
 [Unit]
-Description=File Synchronizer Daemon
-After=network.target
+Description=File Synchronizer Background Daemon
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 # Initialize a client from the binary from your local bin
 ExecStart=$INSTALL_DIR/f5 init
+Environment=F5_DAEMON=1
 Restart=on-failure
 RestartSec=5
 
@@ -53,5 +55,6 @@ fi
 # Reload systemd and enable the service
 systemctl --user daemon-reload
 systemctl --user enable --now f5.service
+file-syncer init --config-path "$CONFIG_PATH"
 
 echo "Installation complete! The daemon is now running in the background."
