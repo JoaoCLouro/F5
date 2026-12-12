@@ -35,8 +35,8 @@ fn main() -> ExitCode {
 fn run() -> Result<(), SyncerError> {
     let (sock_path, lock_path) = runtime_paths()?;
 
-    // Check SERVICE_FILE before clap parses CLI args (the spawned daemon receives no subcommand)
-    if env::var_os("SERVICE_FILE").is_some() {
+    // Check F5_DAEMON running indicator before clap parses CLI args (the spawned daemon receives no subcommand)
+    if env::var_os("F5_DAEMON").is_some() {
         return daemon::run(&sock_path, &lock_path);
     }
 
@@ -125,10 +125,7 @@ fn private_fallback_dir() -> Result<PathBuf, SyncerError> {
 fn ensure_daemon_is_running(sock_path: &Path) -> Result<StdUnixStream, SyncerError> {
     let exe = env::current_exe()?;
     std::process::Command::new(exe)
-        .env(
-            "SERVICE_FILE",
-            format!("{:?}/.config/systemd/user/f5.service", env::var_os("HOME")),
-        )
+        .env("F5_DAEMON", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
