@@ -1,6 +1,8 @@
 use crate::cli::{ControlRequest, ControlResponse};
-use crate::types::SyncerError;
+use crate::types::{Command, SyncerError};
+use crate::watcher::DirectoryWatcher;
 use bytes::Bytes;
+use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
@@ -10,8 +12,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+/// Shared Daemon State Handler
+struct DaemonState {
+    client_server: Mutex<Option<JoinHandle<()>>>,
+    watchers: DashMap<(String, String), DirectoryWatcher>,
+    fs_tx: mpsc::Sender<Command>,
+    config: String,
+}
 
 /// Largest frame (one serialized request or response) either side will accept.
 /// Shared by the daemon and the CLI so both ends always agree.
