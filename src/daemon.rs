@@ -16,12 +16,17 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
+/// Client Runtime Handler
+struct ClientRuntime {
+    handler: JoinHandle<()>,
+    config: PathBuf,
+}
+
 /// Shared Daemon State Handler
 struct DaemonState {
-    client_server: Mutex<Option<JoinHandle<()>>>,
+    client_server: Mutex<Option<ClientRuntime>>,
     watchers: DashMap<(String, String), DirectoryWatcher>,
     fs_tx: mpsc::Sender<Command>,
-    config: String,
 }
 
 /// Largest frame (one serialized request or response) either side will accept.
