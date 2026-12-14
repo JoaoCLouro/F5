@@ -9,6 +9,7 @@ use rkyv::util::AlignedVec;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -26,7 +27,7 @@ struct ClientRuntime {
 struct DaemonState {
     client_server: Mutex<Option<ClientRuntime>>,
     watchers: DashMap<(String, String), DirectoryWatcher>,
-    fs_tx: mpsc::Sender<Command>,
+    fs_tx: mpsc::Sender<String>,
 }
 
 /// Largest frame (one serialized request or response) either side will accept.
@@ -135,7 +136,13 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     // Channel where OS `notify` watcher threads will push raw filesystem events.
     // The sender is kept alive here until real watchers are wired up.
-    let (_fs_tx, mut fs_rx) = mpsc::channel::<String>(256);
+    let (fs_tx, mut fs_rx) = mpsc::channel::<String>(256);
+    // Initializes the daemon state
+    let state = Arc::new(DaemonState {
+        client_server: Mutex::new(None),
+        watchers: DashMap::new(),
+        fs_tx,
+    });
 
     // Main daemon loop: CLI commands, filesystem events and shutdown triggers
     // are all raced in one select so no handler can starve another.
@@ -145,8 +152,9 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let shut = shutdown_tx.clone();
+                    let state = Arc::clone(&state);
                     tokio::spawn(async move {
-                        if let Err(e) = handle_client(stream, shut).await {
+                        if let Err(e) = handle_client(stream, state, shut).await {
                             eprintln!("UDS client error: {e}");
                         }
                     });
@@ -169,7 +177,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
             _ = sigterm.recv() => break,
         }
     }
-
+    shutdown_subsystems(&state).await;
     Ok(())
 }
 
@@ -190,7 +198,11 @@ async fn send_response(
     Ok(())
 }
 
-async fn handle_client(stream: UnixStream, shutdown_tx: mpsc::Sender<()>) -> Result<(), BoxError> {
+async fn handle_client(
+    stream: UnixStream,
+    state: Arc<DaemonState>,
+    shutdown_tx: mpsc::Sender<()>,
+) -> Result<(), BoxError> {
     // Length-delimited frames let one connection carry several request/response
     // pairs. Each frame is one serialized `ControlRequest` or `ControlResponse`,
     // limited to MAX_FRAME_LEN bytes.
@@ -228,23 +240,43 @@ async fn handle_client(stream: UnixStream, shutdown_tx: mpsc::Sender<()>) -> Res
         // loop stays responsive to incoming requests.
         let response = match req {
             ControlRequest::Init { config_path } => {
-                // Load config_path and initialize network/sync state
+                let mut guard = state.client_server.lock().await;
+                if let Some(prev) = guard.take() {
+                    prev.handler.abort();
+                    let _ = prev.handler.await;
+                }
+
+                let cfg = PathBuf::from(&config_path);
+                let handler = tokio::spawn(async move {
+                    // TODO: crate::client::serve_client(cfg).await
+                });
+
+                *guard = Some(ClientRuntime {
+                    handler,
+                    config: cfg,
+                });
                 ControlResponse::Ok(format!("Initialized with {config_path}"))
             }
             ControlRequest::Watch {
                 source,
                 destination,
+                config_path,
                 debounce_ms,
-                ..
             } => {
-                let _ = debounce_ms;
-                // Spawn watcher thread for `source` -> `destination`
-                ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                let key = (source.clone(), destination.clone());
+                if state.watchers.contains_key(&key) {
+                    ControlResponse::Err(format!("Already watching {source} -> {destination}"))
+                } else {
+                    let _ = (&config_path, debounce_ms, &state.fs_tx);
+                    // TODO: instantiate `DirectoryWatcher` with `state.fs_tx.clone()` and insert into `state.watchers`
+                    ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                }
             }
             ControlRequest::Stop {
                 source: None,
                 destination: None,
             } => {
+                shutdown_subsystems(&state).await;
                 should_shutdown = true;
                 ControlResponse::Ok("Shutting down daemon".into())
             }
@@ -252,8 +284,25 @@ async fn handle_client(stream: UnixStream, shutdown_tx: mpsc::Sender<()>) -> Res
                 source,
                 destination,
             } => {
-                // Stop matching watcher(s) without shutting down the daemon
-                ControlResponse::Ok(format!("Stopped watcher ({source:?} -> {destination:?})"))
+                let mut removed = 0usize;
+                state.watchers.retain(|(src, dst), _| {
+                    let matches = match (source.as_deref(), destination.as_deref()) {
+                        (Some(s), Some(d)) => src == s && dst == d,
+                        (Some(s), None) => src == s,
+                        (None, Some(d)) => dst == d,
+                        (None, None) => true,
+                    };
+                    if matches {
+                        removed += 1;
+                    }
+                    !matches
+                });
+
+                if removed == 0 {
+                    ControlResponse::Err("No matching active watchers found".into())
+                } else {
+                    ControlResponse::Ok(format!("Stopped {removed} watcher(s)"))
+                }
             }
         };
 
@@ -266,4 +315,12 @@ async fn handle_client(stream: UnixStream, shutdown_tx: mpsc::Sender<()>) -> Res
     }
 
     Ok(())
+}
+
+async fn shutdown_subsystems(state: &DaemonState) {
+    state.watchers.clear();
+    if let Some(runtime) = state.client_server.lock().await.take() {
+        runtime.handler.abort();
+        let _ = runtime.handler.await;
+    }
 }
