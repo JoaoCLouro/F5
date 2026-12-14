@@ -1,4 +1,4 @@
-//! Integration tests for `file_syncer::daemon`.
+//! Integration tests for `f5::daemon`.
 //!
 //! Each test runs a real daemon (its own Tokio runtime on its own thread)
 //! against a private temp directory, and talks to it over the Unix socket
@@ -18,7 +18,7 @@ use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -119,16 +119,21 @@ fn init(path: &str) -> ControlRequest {
     }
 }
 
+fn watch(source: &Path, destination: &Path) -> ControlRequest {
+    ControlRequest::Watch {
+        source: source.to_string_lossy().into_owned(),
+        destination: destination.to_string_lossy().into_owned(),
+        config_path: "/tmp/f5.toml".to_string(),
+        debounce_ms: 50,
+    }
+}
+
 fn stop_all() -> ControlRequest {
     ControlRequest::Stop {
         source: None,
         destination: None,
     }
 }
-
-// NOTE: ControlRequest::Watch has fields I can't see (there is a `..` in the
-// match), so there is no Watch test yet. Once you share cli.rs, add one that
-// checks the "Watching {source} -> {destination}" reply.
 
 #[tokio::test]
 async fn init_replies_with_config_path() {
@@ -200,12 +205,27 @@ async fn targeted_stop_keeps_daemon_alive() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
-    let stop = ControlRequest::Stop {
-        source: Some("a".to_string()),
+    let src_a = tempfile::tempdir().unwrap();
+    let dst_a = tempfile::tempdir().unwrap();
+    let src_b = tempfile::tempdir().unwrap();
+    let dst_b = tempfile::tempdir().unwrap();
+
+    // Start two real watchers (DirectoryWatcher requires existing paths)
+    let w1 = ok_msg(request(&mut c, &watch(src_a.path(), dst_a.path())).await);
+    assert!(w1.starts_with("Watching "), "got: {w1}");
+    ok_msg(request(&mut c, &watch(src_b.path(), dst_b.path())).await);
+
+    // Stop only watcher A
+    let stop_a = ControlRequest::Stop {
+        source: Some(src_a.path().to_string_lossy().into_owned()),
         destination: None,
     };
-    let msg = ok_msg(request(&mut c, &stop).await);
-    assert!(msg.starts_with("Stopped watcher"), "got: {msg}");
+    let msg = ok_msg(request(&mut c, &stop_a).await);
+    assert_eq!(msg, "Stopped 1 watcher(s)");
+
+    // Stopping watcher A a second time now returns an error
+    let err = err_msg(request(&mut c, &stop_a).await);
+    assert!(err.contains("No matching active watchers"), "got: {err}");
 
     // Same connection and a fresh one must still work.
     ok_msg(request(&mut c, &init("still-alive")).await);
