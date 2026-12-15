@@ -1,15 +1,17 @@
 use crate::cli::{ControlRequest, ControlResponse};
-use crate::types::{Command, SyncerError};
+use crate::types::SyncerError;
 use crate::watcher::DirectoryWatcher;
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -23,11 +25,19 @@ struct ClientRuntime {
     config: PathBuf,
 }
 
+/// Represents a batch of filesystem events to be processed together.
+#[derive(Debug)]
+pub struct WatchBatch {
+    pub source: String,
+    pub destination: String,
+    pub paths: Vec<PathBuf>,
+}
+
 /// Shared Daemon State Handler
 struct DaemonState {
     client_server: Mutex<Option<ClientRuntime>>,
     watchers: DashMap<(String, String), DirectoryWatcher>,
-    fs_tx: mpsc::Sender<String>,
+    fs_tx: mpsc::Sender<WatchBatch>,
 }
 
 /// Largest frame (one serialized request or response) either side will accept.
@@ -134,10 +144,8 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
 
     // Channel for shutdown requests coming from `syncer stop`
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-    // Channel where OS `notify` watcher threads will push raw filesystem events.
-    // The sender is kept alive here until real watchers are wired up.
-    let (fs_tx, mut fs_rx) = mpsc::channel::<String>(256);
-    // Initializes the daemon state
+    let (fs_tx, mut fs_rx) = mpsc::channel::<WatchBatch>(256);
+
     let state = Arc::new(DaemonState {
         client_server: Mutex::new(None),
         watchers: DashMap::new(),
@@ -165,11 +173,15 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
                 }
             },
 
-            // 2. Filesystem events emitted by watcher threads
-            Some(raw_event) = fs_rx.recv() => {
-                // TODO: debounce -> diff against snapshot DB -> send update to server/destination.
-                unimplemented!("Ignoring filesystem event (pipeline not implemented yet): {raw_event}");
+            // Filesystem events emitted by watcher threads
+            Some(batch) = fs_rx.recv() => {
+                // TODO: diff `batch.paths` against snapshot DB -> send update to `batch.destination`.
+                eprintln!(
+                    "Event batch for {} -> {}: {:?}",
+                    batch.source, batch.destination, batch.paths
+                );
             }
+
 
             // 3. Shutdown triggered by `syncer stop` (with no args) or a signal
             _ = shutdown_rx.recv() => break,
@@ -260,18 +272,35 @@ async fn handle_client(
             ControlRequest::Watch {
                 source,
                 destination,
-                config_path,
+                config_path: _,
                 debounce_ms,
             } => {
                 let key = (source.clone(), destination.clone());
                 if state.watchers.contains_key(&key) {
                     ControlResponse::Err(format!("Already watching {source} -> {destination}"))
                 } else {
-                    let _ = (&config_path, debounce_ms, &state.fs_tx);
-                    // TODO: instantiate `DirectoryWatcher` with `state.fs_tx.clone()` and insert into `state.watchers`
-                    ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                    match DirectoryWatcher::spawn(PathBuf::from(&source), Vec::new()) {
+                        Ok((watcher, rx)) => {
+                            state.watchers.insert(key, watcher);
+                            let tx = state.fs_tx.clone();
+                            let src = source.clone();
+                            let dst = destination.clone();
+                            tokio::task::spawn_blocking(move || {
+                                bridge_watcher_events(
+                                    rx,
+                                    tx,
+                                    src,
+                                    dst,
+                                    Duration::from_millis(debounce_ms),
+                                );
+                            });
+                            ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                        }
+                        Err(e) => ControlResponse::Err(format!("Failed to watch {source}: {e}")),
+                    }
                 }
             }
+
             ControlRequest::Stop {
                 source: None,
                 destination: None,
@@ -322,5 +351,45 @@ async fn shutdown_subsystems(state: &DaemonState) {
     if let Some(runtime) = state.client_server.lock().await.take() {
         runtime.handler.abort();
         let _ = runtime.handler.await;
+    }
+}
+
+fn bridge_watcher_events(
+    rx: std::sync::mpsc::Receiver<notify::Event>,
+    tx: mpsc::Sender<WatchBatch>,
+    source: String,
+    destination: String,
+    debounce: Duration,
+) {
+    while let Ok(first) = rx.recv() {
+        let mut paths: HashSet<PathBuf> = first.paths.into_iter().collect();
+
+        if !debounce.is_zero() {
+            let deadline = Instant::now() + debounce;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(ev) => paths.extend(ev.paths),
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+
+        if paths.is_empty() {
+            continue;
+        }
+
+        let batch = WatchBatch {
+            source: source.clone(),
+            destination: destination.clone(),
+            paths: paths.into_iter().collect(),
+        };
+        if tx.blocking_send(batch).is_err() {
+            break;
+        }
     }
 }
