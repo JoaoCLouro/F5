@@ -19,15 +19,15 @@ pub enum Action {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 pub struct Changes {
-    line: u16,
-    content: String,
-    action: Action,
+    pub line: u16,
+    pub content: String,
+    pub action: Action,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 pub struct RequestAction {
-    path: String,
-    actions: Vec<Changes>,
+    pub path: String,
+    pub actions: Vec<Changes>,
 }
 
 #[derive(Debug, Clone)]

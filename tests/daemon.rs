@@ -9,6 +9,7 @@
 //!   tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 
 use bytes::Bytes;
+use f5::client::{Action, RequestAction};
 use f5::{
     cli::{ControlRequest, ControlResponse},
     daemon,
@@ -22,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -419,4 +422,195 @@ fn unbindable_socket_path_returns_error_and_releases_lock() {
         request(&mut c, &stop_all()).await;
     });
     assert!(handle.join().unwrap());
+}
+async fn wait_until_async(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[tokio::test]
+async fn duplicate_watch_returns_error() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+
+    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+
+    let err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    assert!(err.contains("Already watching"), "got: {err}");
+
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn watch_nonexistent_source_returns_error() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let base = tempfile::tempdir().unwrap();
+    let missing_src = base.path().join("does-not-exist");
+    let dst = tempfile::tempdir().unwrap();
+
+    let err = err_msg(request(&mut c, &watch(&missing_src, dst.path())).await);
+    assert!(err.contains("Failed to watch"), "got: {err}");
+
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn local_watch_mirrors_create_edit_and_delete() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+
+    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+
+    // 1. Create a nested file in `src` and verify it mirrors to `dst` + `.syncer_state`
+    let sub_dir = src.path().join("nested");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let src_file = sub_dir.join("hello.txt");
+    let dst_file = dst.path().join("nested").join("hello.txt");
+
+    std::fs::write(&src_file, "line 1\nline 2\n").unwrap();
+    wait_until_async("initial file mirror", || {
+        std::fs::read_to_string(&dst_file).ok().as_deref() == Some("line 1\nline 2\n")
+    })
+    .await;
+    assert!(
+        src.path().join(".syncer_state").exists(),
+        "sled state database must be created in source root"
+    );
+
+    // 2. Edit the file and verify the updated content propagates
+    std::fs::write(&src_file, "line 1\nline 2 edited\nline 3\n").unwrap();
+    wait_until_async("edited file mirror", || {
+        std::fs::read_to_string(&dst_file).ok().as_deref()
+            == Some("line 1\nline 2 edited\nline 3\n")
+    })
+    .await;
+
+    // 3. Delete the source file and verify `dst` removes its copy
+    std::fs::remove_file(&src_file).unwrap();
+    wait_until_async("deleted file mirror", || !dst_file.exists()).await;
+
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn http_watch_posts_rkyv_delta_to_peer() {
+    // Bind an ephemeral HTTP peer endpoint compatible with `POST /load`
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<RequestAction>(16);
+
+    let peer_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 512];
+
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+
+                let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+
+                let body = &buf[header_end..header_end + content_len];
+                let mut aligned = AlignedVec::<16>::with_capacity(body.len());
+                aligned.extend_from_slice(body);
+                let req = rkyv::from_bytes::<RequestAction, RkyvError>(&aligned).unwrap();
+                let _ = tx.send(req).await;
+
+                stream
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let src = tempfile::tempdir().unwrap();
+    let watch_req = ControlRequest::Watch {
+        source: src.path().to_string_lossy().into_owned(),
+        destination: format!("http://{peer_addr}/load"),
+        config_path: "/tmp/f5.toml".to_string(),
+        debounce_ms: 40,
+    };
+    ok_msg(request(&mut c, &watch_req).await);
+
+    // 1. Create file -> peer receives Insert actions
+    let file = src.path().join("notes.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for initial HTTP delta")
+        .expect("peer channel closed");
+    assert_eq!(first.path, "notes.txt");
+    assert_eq!(first.actions.len(), 2);
+    assert_eq!(first.actions[0].content, "alpha");
+    assert!(matches!(first.actions[0].action, Action::Insert));
+
+    // 2. Edit line 2 -> peer receives a single Replace action
+    std::fs::write(&file, "alpha\ngamma\n").unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for edit HTTP delta")
+        .expect("peer channel closed");
+    assert_eq!(second.path, "notes.txt");
+    assert_eq!(second.actions.len(), 1);
+    assert_eq!(second.actions[0].line, 1);
+    assert_eq!(second.actions[0].content, "gamma");
+    assert!(matches!(second.actions[0].action, Action::Replace));
+
+    peer_task.abort();
+    drop(c);
+    assert!(h.shutdown().await);
 }
