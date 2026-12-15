@@ -9,7 +9,13 @@ use std::fmt::Write as _;
 
 use crate::client::{Action, Changes};
 use crate::types::FileMetaData;
-use crate::{client::RequestAction, types::SyncerError, daemon::PendingSnapshot};
+use crate::{client::RequestAction, types::SyncerError};
+
+/// Holds serialized `FileMetaData` and raw file bytes to commit after delivery succeeds.
+pub struct PendingSnapshot {
+    pub meta_bytes: Vec<u8>,
+    pub content_bytes: Vec<u8>,
+}
 
 pub fn get_or_open_db(
     dbs: &DashMap<PathBuf, sled::Db>,
@@ -22,6 +28,35 @@ pub fn get_or_open_db(
     let db = sled::open(&db_path).map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
     dbs.insert(source_root.to_path_buf(), db.clone());
     Ok(db)
+}
+
+/// Persists updated `FileMetaData` and snapshot bytes (or removes deleted keys) in `sled`.
+pub fn commit_snapshot(
+    db: &sled::Db,
+    rel_path: &str,
+    pending: Option<PendingSnapshot>,
+) -> Result<(), SyncerError> {
+    let snapshots = db
+        .open_tree("snapshots")
+        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
+
+    match pending {
+        Some(snap) => {
+            db.insert(rel_path.as_bytes(), snap.meta_bytes)
+                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
+            snapshots
+                .insert(rel_path.as_bytes(), snap.content_bytes)
+                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
+        }
+        None => {
+            db.remove(rel_path.as_bytes())
+                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
+            snapshots
+                .remove(rel_path.as_bytes())
+                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds a file delta by comparing the current state of a file on disk with its historical metadata stored in the sled database. 

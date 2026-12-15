@@ -49,12 +49,6 @@ struct DaemonState {
     fs_tx: mpsc::Sender<WatchBatch>,
 }
 
-/// Holds serialized `FileMetaData` and raw file bytes to commit after delivery succeeds.
-pub struct PendingSnapshot {
-    pub meta_bytes: Vec<u8>,
-    pub content_bytes: Vec<u8>,
-}
-
 /// Largest frame (one serialized request or response) either side will accept.
 /// Shared by the daemon and the CLI so both ends always agree.
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
@@ -436,29 +430,8 @@ async fn process_watch_batch(
 
         // 4. Commit updated `FileMetaData` and snapshot bytes (or remove keys on delete)
         let db_commit = db.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), SyncerError> {
-            let snapshots = db_commit
-                .open_tree("snapshots")
-                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-            match pending_snapshot {
-                Some(snap) => {
-                    db_commit
-                        .insert(rel_str.as_bytes(), snap.meta_bytes)
-                        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-                    snapshots
-                        .insert(rel_str.as_bytes(), snap.content_bytes)
-                        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-                }
-                None => {
-                    db_commit
-                        .remove(rel_str.as_bytes())
-                        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-                    snapshots
-                        .remove(rel_str.as_bytes())
-                        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-                }
-            }
-            Ok(())
+        tokio::task::spawn_blocking(move || {
+            crate::db::commit_snapshot(&db_commit, &rel_str, pending_snapshot)
         })
         .await
         .map_err(|e| SyncerError::Daemon(format!("DB commit panicked: {e}")))??;
