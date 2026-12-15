@@ -1,11 +1,10 @@
-use std::path::{Path, PathBuf};
-use std::time::{UNIX_EPOCH};
 use dashmap::DashMap;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
-
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::client::{Action, Changes};
 use crate::types::FileMetaData;
@@ -59,7 +58,7 @@ pub fn commit_snapshot(
     Ok(())
 }
 
-/// Builds a file delta by comparing the current state of a file on disk with its historical metadata stored in the sled database. 
+/// Builds a file delta by comparing the current state of a file on disk with its historical metadata stored in the sled database.
 /// It returns an optional tuple containing a `RequestAction` and an optional `PendingSnapshot` if changes are detected.
 pub fn build_file_delta(
     db: &sled::Db,

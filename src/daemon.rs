@@ -1,6 +1,6 @@
 use crate::cli::{ControlRequest, ControlResponse};
 use crate::db::{build_file_delta, get_or_open_db};
-use crate::types::{SyncerError};
+use crate::types::SyncerError;
 use crate::watcher::{DirectoryWatcher, bridge_watcher_events};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -222,8 +222,6 @@ async fn send_response(
     framed.send(Bytes::copy_from_slice(&bytes)).await?;
     Ok(())
 }
-
-
 
 /// Responsible for handling filesystem events from the OS watcher thread and sending them to the async runtime.
 /// Decides which events to ignore based on the provided ignore patterns and what to do with them.
@@ -493,7 +491,6 @@ async fn send_to_destination(
     .await
     .map_err(|e| SyncerError::Daemon(format!("Local sync task panicked: {e}")))?
 }
-
 
 /// Bridges daemon and peer over HTTP, sending serialized `RequestAction` bytes to the peer's `/load` endpoint.
 async fn post_rkyv_http(target: &str, payload: &[u8]) -> Result<(), SyncerError> {

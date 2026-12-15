@@ -4,8 +4,8 @@ use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use tokio::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::Sender;
 
 /// Handle that manages the background OS watcher thread.
 /// Dropping this handle cleans up the underlying OS event subscription.
