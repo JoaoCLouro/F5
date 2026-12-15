@@ -1,10 +1,14 @@
-use std::path::{Path, PathBuf};
-use std::io::{self, Write};
 use crate::types::{ConflictStrategy, FileMetaData, SyncAction, SyncerError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-pub fn resolve_conflict(source_file: &FileMetaData, dest_file: &FileMetaData, strategy: &ConflictStrategy) -> SyncAction {
+pub fn resolve_conflict(
+    source_file: &FileMetaData,
+    dest_file: &FileMetaData,
+    strategy: &ConflictStrategy,
+) -> SyncAction {
     let path = PathBuf::from(&source_file.relative_path);
-    
+
     match strategy {
         ConflictStrategy::NewerWins => {
             if source_file.modified_time >= dest_file.modified_time {
@@ -12,15 +16,11 @@ pub fn resolve_conflict(source_file: &FileMetaData, dest_file: &FileMetaData, st
             } else {
                 SyncAction::CopyDestToSource(path)
             }
-        },
-        ConflictStrategy::SourceWins => {
-            SyncAction::CopySourceToDest(path)
-        },
-        ConflictStrategy::DestWins => {
-            SyncAction::CopyDestToSource(path)
-        },
+        }
+        ConflictStrategy::SourceWins => SyncAction::CopySourceToDest(path),
+        ConflictStrategy::DestWins => SyncAction::CopyDestToSource(path),
         ConflictStrategy::ManualPrompt => {
-            // Your enum expects (Source path, Destination path). 
+            // Your enum expects (Source path, Destination path).
             // Passing the relative path twice allows the executor to append the root directories later.
             SyncAction::ManualResolution(path.clone(), path)
         }
@@ -29,23 +29,34 @@ pub fn resolve_conflict(source_file: &FileMetaData, dest_file: &FileMetaData, st
 
 pub fn handle_manual_resolution(relative_path: &Path) -> Result<Option<SyncAction>, SyncerError> {
     let path_display = relative_path.display();
-    
+
     loop {
-        print!("Conflict detected: '{}'.\nKeep (s)ource, keep (d)estination, or s(k)ip? [s/d/k]: ", path_display);
-        
+        print!(
+            "Conflict detected: '{}'.\nKeep (s)ource, keep (d)estination, or s(k)ip? [s/d/k]: ",
+            path_display
+        );
+
         // Flush stdout to ensure the prompt prints before waiting for input
-        io::stdout().flush().map_err(SyncerError::Io)?; 
-        
+        io::stdout().flush().map_err(SyncerError::Io)?;
+
         let mut input = String::new();
         io::stdin().read_line(&mut input).map_err(SyncerError::Io)?;
-        
+
         match input.trim().to_lowercase().as_str() {
-            "s" | "source" => return Ok(Some(SyncAction::CopySourceToDest(relative_path.to_path_buf()))),
-            "d" | "dest" => return Ok(Some(SyncAction::CopyDestToSource(relative_path.to_path_buf()))),
+            "s" | "source" => {
+                return Ok(Some(SyncAction::CopySourceToDest(
+                    relative_path.to_path_buf(),
+                )));
+            }
+            "d" | "dest" => {
+                return Ok(Some(SyncAction::CopyDestToSource(
+                    relative_path.to_path_buf(),
+                )));
+            }
             "k" | "skip" => {
                 println!("Skipping '{}'...", path_display);
                 return Ok(None);
-            },
+            }
             _ => {
                 println!("Invalid input. Please enter 's', 'd', or 'k'.\n");
                 continue; // Loop back and ask again
@@ -57,7 +68,7 @@ pub fn handle_manual_resolution(relative_path: &Path) -> Result<Option<SyncActio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FileMetaData, ConflictStrategy, SyncAction};
+    use crate::types::{ConflictStrategy, FileMetaData, SyncAction};
     use std::path::PathBuf;
 
     // Helper to quickly spawn metadata payloads in memory
@@ -92,8 +103,12 @@ mod tests {
         let expected_path = PathBuf::from("code/main.rs");
 
         // Even though dest is newer, SourceWins must force a SourceToDest copy
-        let source_action = resolve_conflict(&source_file, &dest_file, &ConflictStrategy::SourceWins);
-        assert_eq!(source_action, SyncAction::CopySourceToDest(expected_path.clone()));
+        let source_action =
+            resolve_conflict(&source_file, &dest_file, &ConflictStrategy::SourceWins);
+        assert_eq!(
+            source_action,
+            SyncAction::CopySourceToDest(expected_path.clone())
+        );
 
         // Even though source is newer (swapped), DestWins must force a DestToSource copy
         let dest_action = resolve_conflict(&dest_file, &source_file, &ConflictStrategy::DestWins);
