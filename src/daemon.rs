@@ -22,6 +22,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use walkdir::WalkDir;
 
 /// Client Runtime Handler
 struct ClientRuntime {
@@ -436,7 +437,13 @@ async fn process_watch_batch(
     let source_root = PathBuf::from(&batch.source);
     let db = get_or_open_db(&state.dbs, &source_root)?;
 
-    for abs_path in batch.paths {
+    // Expand any newly created directories in case files were written before
+    // `inotify` finished registering watches on the new subdirectory.
+    let expanded_paths = tokio::task::spawn_blocking(move || expand_batch_paths(batch.paths))
+        .await
+        .map_err(|e| SyncerError::Daemon(format!("Path expansion panicked: {e}")))?;
+
+    for abs_path in expanded_paths {
         let Ok(rel_path) = abs_path.strip_prefix(&source_root) else {
             continue;
         };
@@ -491,6 +498,26 @@ async fn process_watch_batch(
     }
 
     Ok(())
+}
+
+fn expand_batch_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut expanded = HashSet::new();
+    for path in paths {
+        if path.is_dir() {
+            for entry in WalkDir::new(&path)
+                .into_iter()
+                .filter_entry(|e| !e.path().to_string_lossy().contains(".syncer_state"))
+                .filter_map(Result::ok)
+            {
+                if entry.file_type().is_file() {
+                    expanded.insert(entry.into_path());
+                }
+            }
+        } else {
+            expanded.insert(path);
+        }
+    }
+    expanded.into_iter().collect()
 }
 
 fn get_or_open_db(
