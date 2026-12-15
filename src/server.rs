@@ -1,10 +1,9 @@
 use dashmap::DashMap;
-use dotenv;
 use local_ip_address::local_ip;
 use rkyv::{Archive, Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::types::EventLog;
 use server_routes::setup_routes;
@@ -33,18 +32,32 @@ type UserPool = Arc<DashMap<String, (User, User)>>;
 
 const DEFAULT_PORT: u16 = 8080;
 
-#[tokio::main(flavor = "multi_thread")]
-pub async fn build_server() {
-    // Loads the .env file
-    let _ = dotenv::dotenv();
-    let port: u16 = validate_port(&dotenv::var("SERVER_PORT").unwrap());
-    let ip = local_ip().unwrap();
+pub async fn build_server(config_path: PathBuf) {
+    let _ = dotenvy::from_path_override(&config_path);
+    let port = validate_port(&dotenv::var("SERVER_PORT").unwrap_or_default());
+
+    let ip = match local_ip() {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("Failed to resolve local IP: {e}");
+            return;
+        }
+    };
 
     let pool: UserPool = Arc::new(DashMap::new());
     let app = setup_routes(pool);
-    let listener = TcpListener::bind((ip, port)).await.unwrap();
 
-    axum::serve(listener, app).await.unwrap();
+    let listener = match TcpListener::bind((ip, port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Failed to bind server on {ip}:{port}: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("Server error: {e}");
+    }
 }
 
 fn validate_port(s: &str) -> u16 {

@@ -1,6 +1,7 @@
 use local_ip_address::local_ip;
 use rkyv::{Archive, Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::{
     net::TcpListener,
@@ -39,7 +40,9 @@ pub struct AppState<T> {
 
 const DEFAULT_PORT: u16 = 3000;
 
-async fn serve_client() {
+pub async fn serve_client(config_path: PathBuf) {
+    // Loads the .env file
+    let _ = dotenv::from_path(&config_path);
     let port: u16 = validate_port(&dotenv::var("CLIENT_PORT").unwrap());
     let ip = local_ip().unwrap();
     // tokio channel for inner local network connections

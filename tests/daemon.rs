@@ -9,7 +9,6 @@
 //!   tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 
 use bytes::Bytes;
-use f5::client::{Action, RequestAction};
 use f5::{
     cli::{ControlRequest, ControlResponse},
     daemon,
@@ -27,6 +26,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use f5::client::{Action, Changes, RequestAction};
+use f5::server::{NetInfo, User};
+use local_ip_address::local_ip;
+use std::net::SocketAddr;
+use tokio::net::TcpStream;
+
 
 type Client = Framed<UnixStream, LengthDelimitedCodec>;
 
@@ -116,10 +121,19 @@ fn err_msg(resp: ControlResponse) -> String {
     }
 }
 
-fn init(path: &str) -> ControlRequest {
+fn init_with_type(path: &str, node_type: Option<&str>) -> ControlRequest {
     ControlRequest::Init {
         config_path: path.to_string(),
+        node_type: node_type.map(str::to_owned),
     }
+}
+
+fn init(path: &str) -> ControlRequest {
+    init_with_type(path, Some("client"))
+}
+
+fn init_server(path: &str) -> ControlRequest {
+    init_with_type(path, Some("server"))
 }
 
 fn watch(source: &Path, destination: &Path) -> ControlRequest {
@@ -144,7 +158,84 @@ async fn init_replies_with_config_path() {
     let mut c = h.client().await;
 
     let msg = ok_msg(request(&mut c, &init("/etc/syncer.toml")).await);
-    assert_eq!(msg, "Initialized with /etc/syncer.toml");
+    assert_eq!(msg, "Initialized client with /etc/syncer.toml");
+
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn server_mode_rejects_watch_and_targeted_stop_but_allows_full_stop() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let msg = ok_msg(request(&mut c, &init_server("/etc/server.env")).await);
+    assert_eq!(msg, "Initialized server with /etc/server.env");
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+
+    // Watch is forbidden in server mode
+    let watch_err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    assert!(
+        watch_err.contains("Server mode only supports `init` and `stop`"),
+        "got: {watch_err}"
+    );
+
+    // Targeted watcher stop is also forbidden in server mode
+    let targeted_stop = ControlRequest::Stop {
+        source: Some(src.path().to_string_lossy().into_owned()),
+        destination: None,
+    };
+    let stop_err = err_msg(request(&mut c, &targeted_stop).await);
+    assert!(
+        stop_err.contains("Server mode only supports `init` and `stop`"),
+        "got: {stop_err}"
+    );
+
+    // Full daemon shutdown (`stop` with no args) remains allowed
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn init_resolves_type_from_config_file_and_rejects_invalid_values() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.env");
+    std::fs::write(&empty_cfg, "SERVER_PORT=8080\n").unwrap();
+
+    // Missing TYPE in both CLI request and config file returns an error
+    if std::env::var("TYPE").is_err() {
+        let missing_err = err_msg(
+            request(
+                &mut c,
+                &init_with_type(&empty_cfg.to_string_lossy(), None),
+            )
+            .await,
+        );
+        assert!(missing_err.contains("Missing TYPE"), "got: {missing_err}");
+    }
+
+    // Invalid TYPE value returns an error
+    let invalid_err = err_msg(
+        request(
+            &mut c,
+            &init_with_type(&empty_cfg.to_string_lossy(), Some("invalid")),
+        )
+        .await,
+    );
+    assert!(invalid_err.contains("Invalid TYPE"), "got: {invalid_err}");
+
+    // Fallback to TYPE defined inside the config file when CLI node_type is None
+    let server_cfg = dir.path().join("server.env");
+    std::fs::write(&server_cfg, "TYPE=server\nSERVER_PORT=8080\n").unwrap();
+    let cfg_path_str = server_cfg.to_string_lossy().into_owned();
+
+    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path_str, None)).await);
+    assert_eq!(msg, format!("Initialized server with {cfg_path_str}"));
 
     drop(c);
     assert!(h.shutdown().await);
@@ -157,7 +248,7 @@ async fn multiple_requests_share_one_connection() {
 
     for i in 0..5 {
         let msg = ok_msg(request(&mut c, &init(&format!("cfg{i}"))).await);
-        assert_eq!(msg, format!("Initialized with cfg{i}"));
+        assert_eq!(msg, format!("Initialized client with cfg{i}"));
     }
 
     drop(c);
@@ -176,7 +267,7 @@ async fn many_concurrent_clients_are_served() {
         }));
     }
     for (i, t) in tasks.into_iter().enumerate() {
-        assert_eq!(t.await.unwrap(), format!("Initialized with c{i}"));
+        assert_eq!(t.await.unwrap(), format!("Initialized client with c{i}"));
     }
 
     assert!(h.shutdown().await);
@@ -423,6 +514,7 @@ fn unbindable_socket_path_returns_error_and_releases_lock() {
     });
     assert!(handle.join().unwrap());
 }
+
 async fn wait_until_async(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -433,6 +525,74 @@ async fn wait_until_async(what: &str, mut cond: impl FnMut() -> bool) {
     }
     panic!("timed out waiting for: {what}");
 }
+
+fn free_local_addr() -> SocketAddr {
+    let ip = local_ip().expect("failed to resolve local IP");
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn write_env_file(dir: &Path, name: &str, contents: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+async fn wait_for_tcp(addr: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if TcpStream::connect(addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for TCP listener on {addr}");
+}
+
+async fn send_http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let header = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+
+    stream.write_all(header.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::with_capacity(512);
+    stream.read_to_end(&mut raw).await.unwrap();
+
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing HTTP header terminator");
+    let status_line = std::str::from_utf8(&raw[..header_end])
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    (status_code, raw[header_end + 4..].to_vec())
+}
+
 
 #[tokio::test]
 async fn duplicate_watch_returns_error() {
@@ -613,4 +773,227 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
     peer_task.abort();
     drop(c);
     assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn client_init_starts_http_listener_and_accepts_load_requests() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let client_addr = free_local_addr();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = write_env_file(
+        cfg_dir.path(),
+        "client.env",
+        &format!("TYPE=client\nCLIENT_PORT={}\n", client_addr.port()),
+    );
+
+    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
+    assert_eq!(msg, format!("Initialized client with {cfg_path}"));
+
+    wait_for_tcp(client_addr).await;
+
+    // Verify the live client router accepts an `rkyv`-encoded `RequestAction` on `POST /load`
+    let req_action = RequestAction {
+        path: "hello.txt".to_string(),
+        actions: vec![Changes {
+            line: 0,
+            content: "hello from test".to_string(),
+            action: Action::Insert,
+        }],
+    };
+    let payload = rkyv::to_bytes::<RkyvError>(&req_action).unwrap();
+    let (status, _) = send_http_request(client_addr, "POST", "/load", &payload).await;
+    assert_eq!(status, 202);
+
+    drop(c);
+    assert!(h.shutdown().await);
+
+    // Confirm the client listener is aborted and closed after daemon shutdown
+    assert!(TcpStream::connect(client_addr).await.is_err());
+}
+
+#[tokio::test]
+async fn server_init_starts_http_listener_and_registers_user_pairs() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let server_addr = free_local_addr();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = write_env_file(
+        cfg_dir.path(),
+        "server.env",
+        &format!("TYPE=server\nSERVER_PORT={}\n", server_addr.port()),
+    );
+
+    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
+    assert_eq!(msg, format!("Initialized server with {cfg_path}"));
+
+    wait_for_tcp(server_addr).await;
+
+    // Verify `GET /` responds 200 OK
+    let (root_status, _) = send_http_request(server_addr, "GET", "/", &[]).await;
+    assert_eq!(root_status, 200);
+
+    // Verify `POST /users` registers a `(User, User)` pair and returns 201 Created + session hash
+    let pair = (
+        User {
+            net: NetInfo {
+                ip: "127.0.0.1".to_string(),
+                port: 3001,
+            },
+            path: "/src".to_string(),
+        },
+        User {
+            net: NetInfo {
+                ip: "127.0.0.1".to_string(),
+                port: 3002,
+            },
+            path: "/dst".to_string(),
+        },
+    );
+    let payload = rkyv::to_bytes::<RkyvError>(&pair).unwrap();
+    let (create_status, body) = send_http_request(server_addr, "POST", "/users", &payload).await;
+    assert_eq!(create_status, 201);
+    assert!(!body.is_empty(), "expected non-empty session hash from /users");
+
+    // Verify `watch` is blocked while initialized as a server
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let watch_err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    assert!(
+        watch_err.contains("Server mode only supports `init` and `stop`"),
+        "got: {watch_err}"
+    );
+
+    drop(c);
+    assert!(h.shutdown().await);
+    assert!(TcpStream::connect(server_addr).await.is_err());
+}
+
+#[tokio::test]
+async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let client_addr = free_local_addr();
+    let client_cfg = write_env_file(
+        cfg_dir.path(),
+        "client.env",
+        &format!("TYPE=client\nCLIENT_PORT={}\n", client_addr.port()),
+    );
+
+    // 1. Start in client mode with an active directory watch
+    ok_msg(request(&mut c, &init_with_type(&client_cfg, Some("client"))).await);
+    wait_for_tcp(client_addr).await;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+
+    std::fs::write(src.path().join("before.txt"), "synced\n").unwrap();
+    wait_until_async("initial client watch sync", || {
+        dst.path().join("before.txt").exists()
+    })
+    .await;
+
+    // 2. Re-initialize the running daemon into server mode
+    let server_addr = free_local_addr();
+    let server_cfg = write_env_file(
+        cfg_dir.path(),
+        "server.env",
+        &format!("TYPE=server\nSERVER_PORT={}\n", server_addr.port()),
+    );
+    let msg = ok_msg(request(&mut c, &init_with_type(&server_cfg, Some("server"))).await);
+    assert_eq!(msg, format!("Initialized server with {server_cfg}"));
+
+    wait_for_tcp(server_addr).await;
+
+    // 3. Old client listener must be down and cleared watchers must no longer sync
+    assert!(
+        TcpStream::connect(client_addr).await.is_err(),
+        "previous client HTTP server must be aborted on re-init"
+    );
+
+    std::fs::write(src.path().join("after.txt"), "should not sync\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !dst.path().join("after.txt").exists(),
+        "watchers must be cleared when switching to server mode"
+    );
+
+    drop(c);
+    assert!(h.shutdown().await);
+}
+
+#[test]
+fn cli_init_starts_client_and_server_from_type_env() {
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+
+    let client_ip = local_ip_address::local_ip().unwrap();
+    let client_port = {
+        let l = std::net::TcpListener::bind((client_ip, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let server_port = {
+        let l = std::net::TcpListener::bind((client_ip, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let client_env = cfg_dir.path().join("client.env");
+    std::fs::write(&client_env, format!("CLIENT_PORT={client_port}\n")).unwrap();
+
+    let server_env = cfg_dir.path().join("server.env");
+    std::fs::write(&server_env, format!("SERVER_PORT={server_port}\n")).unwrap();
+
+    // 1. Missing TYPE fails with non-zero exit status
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env_remove("TYPE")
+        .args(["init", "--config-path", client_env.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Missing TYPE"));
+
+    // 2. `TYPE=client f5 init` initializes client mode
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("TYPE", "client")
+        .args(["init", "--config-path", client_env.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Initialized client with"));
+
+    // 3. `TYPE=server f5 init` switches the running daemon to server mode and blocks `watch`
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("TYPE", "server")
+        .args(["init", "--config-path", server_env.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Initialized server with"));
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .args([
+            "watch",
+            src.path().to_str().unwrap(),
+            dst.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Server mode only supports `init` and `stop`",
+        ));
+
+    // 4. Clean shutdown
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .arg("stop")
+        .assert()
+        .success();
 }

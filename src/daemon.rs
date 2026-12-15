@@ -1,5 +1,7 @@
+use crate::client::serve_client;
 use crate::cli::{ControlRequest, ControlResponse};
 use crate::db::{build_file_delta, get_or_open_db};
+use crate::server::build_server;
 use crate::types::SyncerError;
 use crate::watcher::{DirectoryWatcher, bridge_watcher_events};
 use bytes::Bytes;
@@ -21,8 +23,49 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use walkdir::WalkDir;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeRole {
+    Client,
+    Server,
+}
+
+impl std::fmt::Display for NodeRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodeRole::Client => write!(f, "client"),
+            NodeRole::Server => write!(f, "server"),
+        }
+    }
+}
+
+
+/// Resolves the node role from the provided configuration file path.
+/// If the "TYPE" environment variable is not set, defaults to `NodeRole::Client`.
+fn resolve_node_role(config_path: &Path, cli_node_type: Option<&str>) -> Result<NodeRole, String> {
+    let _ = dotenv::from_path(config_path);
+
+    let raw_type = cli_node_type
+        .map(str::to_owned)
+        .or_else(|| dotenv::var("TYPE").ok());
+
+    match raw_type.as_deref().map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("client") => Ok(NodeRole::Client),
+        Some(t) if t.eq_ignore_ascii_case("server") => Ok(NodeRole::Server),
+        Some(other) => Err(format!(
+            "Invalid TYPE '{other}': expected 'client' or 'server'"
+        )),
+        None => Err(
+            "Missing TYPE environment variable (expected 'client' or 'server')".into(),
+        ),
+    }
+}
+
+
+
+
 /// Client Runtime Handler
-struct ClientRuntime {
+struct ServiceRuntime {
+    role: NodeRole,
     handler: JoinHandle<()>,
     _config: PathBuf,
 }
@@ -43,7 +86,7 @@ struct WatchEntry {
 
 /// Shared Daemon State Handler
 struct DaemonState {
-    client_server: Mutex<Option<ClientRuntime>>,
+    runtime: Mutex<Option<ServiceRuntime>>,
     watchers: DashMap<(String, String), WatchEntry>,
     dbs: DashMap<PathBuf, sled::Db>,
     fs_tx: mpsc::Sender<WatchBatch>,
@@ -156,7 +199,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
     let (fs_tx, mut fs_rx) = mpsc::channel::<WatchBatch>(256);
 
     let state = Arc::new(DaemonState {
-        client_server: Mutex::new(None),
+        runtime: Mutex::new(None),
         watchers: DashMap::new(),
         dbs: DashMap::new(),
         fs_tx,
@@ -264,62 +307,87 @@ async fn handle_client(
 
         let mut should_shutdown = false;
 
-        let response = match req {
-            ControlRequest::Init { config_path } => {
-                let mut guard = state.client_server.lock().await;
-                if let Some(prev) = guard.take() {
-                    prev.handler.abort();
-                    let _ = prev.handler.await;
-                }
-
+                let response = match req {
+            ControlRequest::Init {
+                config_path,
+                node_type,
+            } => {
                 let cfg = PathBuf::from(&config_path);
-                let cfg_for_task = cfg.clone();
-                let handler = tokio::spawn(async move {
-                    let _ = &cfg_for_task;
-                    // Uncomment once `serve_client(config_path: PathBuf)` is `pub` in `src/client.rs`:
-                    // crate::client::serve_client(cfg_for_task).await;
-                });
+                match resolve_node_role(&cfg, node_type.as_deref()) {
+                    Err(msg) => ControlResponse::Err(msg),
+                    Ok(role) => {
+                        let mut guard = state.runtime.lock().await;
+                        if let Some(prev) = guard.take() {
+                            prev.handler.abort();
+                            let _ = prev.handler.await;
+                        }
 
-                *guard = Some(ClientRuntime {
-                    handler,
-                    _config: cfg,
-                });
-                ControlResponse::Ok(format!("Initialized with {config_path}"))
+                        if role == NodeRole::Server {
+                            state.watchers.clear();
+                            state.dbs.clear();
+                        }
+
+                        let cfg_for_task = cfg.clone();
+                        let handler = match role {
+                            NodeRole::Client => {
+                                tokio::spawn(serve_client(cfg_for_task))
+                            }
+                            NodeRole::Server => {
+                                tokio::spawn(build_server(cfg_for_task))
+                            }
+                        };
+
+                        *guard = Some(ServiceRuntime {
+                            role,
+                            handler,
+                            _config: cfg,
+                        });
+                        ControlResponse::Ok(format!("Initialized {role} with {config_path}"))
+                    }
+                }
             }
+
             ControlRequest::Watch {
                 source,
                 destination,
                 config_path: _,
                 debounce_ms,
             } => {
-                let key = (source.clone(), destination.clone());
-                if state.watchers.contains_key(&key) {
-                    ControlResponse::Err(format!("Already watching {source} -> {destination}"))
+                let active_role = state.runtime.lock().await.as_ref().map(|r| r.role);
+                if active_role == Some(NodeRole::Server) {
+                    ControlResponse::Err("Server mode only supports `init` and `stop`".into())
                 } else {
-                    match DirectoryWatcher::spawn(PathBuf::from(&source), Vec::new()) {
-                        Ok((watcher, rx)) => {
-                            state.watchers.insert(
-                                key,
-                                WatchEntry {
-                                    _watcher: watcher,
-                                    sync_lock: Arc::new(Mutex::new(())),
-                                },
-                            );
-                            let tx = state.fs_tx.clone();
-                            let src = source.clone();
-                            let dst = destination.clone();
-                            tokio::task::spawn_blocking(move || {
-                                bridge_watcher_events(
-                                    rx,
-                                    tx,
-                                    src,
-                                    dst,
-                                    Duration::from_millis(debounce_ms),
+                    let key = (source.clone(), destination.clone());
+                    if state.watchers.contains_key(&key) {
+                        ControlResponse::Err(format!("Already watching {source} -> {destination}"))
+                    } else {
+                        match DirectoryWatcher::spawn(PathBuf::from(&source), Vec::new()) {
+                            Ok((watcher, rx)) => {
+                                state.watchers.insert(
+                                    key,
+                                    WatchEntry {
+                                        _watcher: watcher,
+                                        sync_lock: Arc::new(Mutex::new(())),
+                                    },
                                 );
-                            });
-                            ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                                let tx = state.fs_tx.clone();
+                                let src = source.clone();
+                                let dst = destination.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    bridge_watcher_events(
+                                        rx,
+                                        tx,
+                                        src,
+                                        dst,
+                                        Duration::from_millis(debounce_ms),
+                                    );
+                                });
+                                ControlResponse::Ok(format!("Watching {source} -> {destination}"))
+                            }
+                            Err(e) => {
+                                ControlResponse::Err(format!("Failed to watch {source}: {e}"))
+                            }
                         }
-                        Err(e) => ControlResponse::Err(format!("Failed to watch {source}: {e}")),
                     }
                 }
             }
@@ -335,24 +403,29 @@ async fn handle_client(
                 source,
                 destination,
             } => {
-                let mut removed = 0usize;
-                state.watchers.retain(|(src, dst), _| {
-                    let matches = match (source.as_deref(), destination.as_deref()) {
-                        (Some(s), Some(d)) => src == s && dst == d,
-                        (Some(s), None) => src == s,
-                        (None, Some(d)) => dst == d,
-                        (None, None) => true,
-                    };
-                    if matches {
-                        removed += 1;
-                    }
-                    !matches
-                });
-
-                if removed == 0 {
-                    ControlResponse::Err("No matching active watchers found".into())
+                let active_role = state.runtime.lock().await.as_ref().map(|r| r.role);
+                if active_role == Some(NodeRole::Server) {
+                    ControlResponse::Err("Server mode only supports `init` and `stop`".into())
                 } else {
-                    ControlResponse::Ok(format!("Stopped {removed} watcher(s)"))
+                    let mut removed = 0usize;
+                    state.watchers.retain(|(src, dst), _| {
+                        let matches = match (source.as_deref(), destination.as_deref()) {
+                            (Some(s), Some(d)) => src == s && dst == d,
+                            (Some(s), None) => src == s,
+                            (None, Some(d)) => dst == d,
+                            (None, None) => true,
+                        };
+                        if matches {
+                            removed += 1;
+                        }
+                        !matches
+                    });
+
+                    if removed == 0 {
+                        ControlResponse::Err("No matching active watchers found".into())
+                    } else {
+                        ControlResponse::Ok(format!("Stopped {removed} watcher(s)"))
+                    }
                 }
             }
         };
@@ -371,11 +444,12 @@ async fn handle_client(
 async fn shutdown_subsystems(state: &DaemonState) {
     state.watchers.clear();
     state.dbs.clear();
-    if let Some(runtime) = state.client_server.lock().await.take() {
+    if let Some(runtime) = state.runtime.lock().await.take() {
         runtime.handler.abort();
         let _ = runtime.handler.await;
     }
 }
+
 
 /// Processes a batch of file system events.
 /// Responsible for computing file deltas, sending them to the destination, and committing changes to the database.

@@ -16,6 +16,7 @@ struct Cli {
 pub enum ControlRequest {
     Init {
         config_path: String,
+        node_type: Option<String>,
     },
     Watch {
         source: String,
@@ -98,6 +99,7 @@ pub fn into_control_request(cmd: Command) -> Result<Option<ControlRequest>, Sync
             }
             Ok(Some(ControlRequest::Init {
                 config_path: normalize_location(&config_path),
+                node_type: std::env::var("TYPE").ok(),
             }))
         }
 
