@@ -1,7 +1,39 @@
-use crate::types::{Command, SyncerError};
-use clap::Parser;
-use rkyv::{Archive, Deserialize, Serialize};
+pub mod client;
+
+use crate::error::SyncerError;
+use crate::protocol::ipc::ControlRequest;
+use clap::{Parser, Subcommand};
 use std::path::Path;
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    Init {
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
+        #[arg(short, long)]
+        verbose: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    Watch {
+        source: String,
+        destination: String,
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
+        #[arg(short, long)]
+        verbose: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value = "500")]
+        debounce: u64,
+    },
+
+    Stop {
+        source: Option<String>,
+        destination: Option<String>,
+    },
+}
 
 #[derive(Parser)]
 #[command(name = "syncer")]
@@ -9,31 +41,6 @@ use std::path::Path;
 struct Cli {
     #[command(subcommand)]
     event: Command,
-}
-
-/// Wire protocol sent from the CLI to the background daemon over UDS.
-#[derive(Debug, Archive, Serialize, Deserialize)]
-pub enum ControlRequest {
-    Init {
-        config_path: String,
-        node_type: Option<String>,
-    },
-    Watch {
-        source: String,
-        destination: String,
-        config_path: String,
-        debounce_ms: u64,
-    },
-    Stop {
-        source: Option<String>,
-        destination: Option<String>,
-    },
-}
-
-#[derive(Debug, Archive, Serialize, Deserialize)]
-pub enum ControlResponse {
-    Ok(String),
-    Err(String),
 }
 
 pub fn parse_args() -> Result<Command, SyncerError> {
@@ -71,7 +78,6 @@ pub fn parse_args() -> Result<Command, SyncerError> {
                     "Source path does not exist: {source}"
                 )));
             }
-            // Only enforce local existence if destination is a filesystem path rather than a URL
             if !destination.contains("://") && !Path::new(destination).exists() {
                 return Err(SyncerError::ValidationError(format!(
                     "Destination path does not exist: {destination}"
@@ -148,4 +154,39 @@ fn normalize_location(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_returns_none_control_request() {
+        let init_dry = Command::Init {
+            config_path: "config.toml".into(),
+            verbose: false,
+            dry_run: true,
+        };
+        assert!(into_control_request(init_dry).unwrap().is_none());
+
+        let watch_dry = Command::Watch {
+            source: ".".into(),
+            destination: "http://127.0.0.1:3000/load".into(),
+            config_path: "config.toml".into(),
+            verbose: false,
+            dry_run: true,
+            debounce: 100,
+        };
+        assert!(into_control_request(watch_dry).unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_location_preserves_urls_and_absolutizes_paths() {
+        assert_eq!(
+            normalize_location("http://127.0.0.1:3000/load"),
+            "http://127.0.0.1:3000/load"
+        );
+        let normalized = normalize_location("relative/nonexistent/path");
+        assert!(Path::new(&normalized).is_absolute());
+    }
 }

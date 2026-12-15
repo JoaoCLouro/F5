@@ -1,8 +1,5 @@
-use clap::Subcommand;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::Deserialize;
-use thiserror::Error;
-
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -54,68 +51,40 @@ pub enum ConflictStrategy {
     DestWins,
 }
 
-#[derive(Error, Debug)]
-pub enum SyncerError {
-    #[error("I/O Error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("{0}")]
-    Watch(String),
-
-    #[error("{0}")]
-    Config(String),
-
-    #[error("{0}")]
-    ValidationError(String),
-
-    #[error("{0}")]
-    UnsupportedCommand(String),
-
-    #[error("{0}")]
-    HashError(String),
-
-    #[error("{0}")]
-    ConflictError(String),
-
-    #[error("Database Error: {0}")]
-    DatabaseError(String),
-
-    #[error("Program Stopped")]
-    Stop(()),
-
-    #[error("Daemon Error: {0}")]
-    Communication(String),
-
-    #[error("Daemon Error: {0}")]
-    Daemon(String),
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum Action {
+    Replace,
+    Remove,
+    Insert,
 }
 
-#[derive(Debug, Clone, Subcommand)]
-pub enum Command {
-    Init {
-        #[arg(long, default_value = "config.toml")]
-        config_path: String,
-        #[arg(short, long)]
-        verbose: bool,
-        #[arg(long)]
-        dry_run: bool,
-    },
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct Changes {
+    pub line: u16,
+    pub content: String,
+    pub action: Action,
+}
 
-    Watch {
-        source: String,
-        destination: String,
-        #[arg(long, default_value = "config.toml")]
-        config_path: String,
-        #[arg(short, long)]
-        verbose: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, default_value = "500")]
-        debounce: u64,
-    },
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct RequestAction {
+    pub path: String,
+    pub actions: Vec<Changes>,
+}
 
-    Stop {
-        source: Option<String>,
-        destination: Option<String>,
-    },
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct NetInfo {
+    pub ip: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct User {
+    pub net: NetInfo,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct RequestInfo {
+    pub hash: String,
+    pub event: EventLog,
 }

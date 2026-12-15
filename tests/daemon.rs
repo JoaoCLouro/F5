@@ -10,8 +10,9 @@
 
 use bytes::Bytes;
 use f5::{
-    cli::{ControlRequest, ControlResponse},
     daemon,
+    protocol::ipc::{ControlRequest, ControlResponse},
+    protocol::sync::{Action, Changes, NetInfo, RequestAction, User},
 };
 use futures::{SinkExt, StreamExt};
 use rkyv::rancor::Error as RkyvError;
@@ -26,8 +27,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use f5::client::{Action, Changes, RequestAction};
-use f5::server::{NetInfo, User};
 use local_ip_address::local_ip;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
@@ -996,4 +995,40 @@ fn cli_init_starts_client_and_server_from_type_env() {
         .arg("stop")
         .assert()
         .success();
+}
+
+#[tokio::test]
+async fn watch_respects_toml_ignore_patterns() {
+    let mut h = Harness::start();
+    let mut c = h.client().await;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("f5.toml");
+    std::fs::write(&cfg_path, "ignore_patterns = [\".tmp\", \"ignored_dir\"]\n").unwrap();
+
+    let watch_req = ControlRequest::Watch {
+        source: src.path().to_string_lossy().into_owned(),
+        destination: dst.path().to_string_lossy().into_owned(),
+        config_path: cfg_path.to_string_lossy().into_owned(),
+        debounce_ms: 40,
+    };
+    ok_msg(request(&mut c, &watch_req).await);
+
+    std::fs::create_dir_all(src.path().join("ignored_dir")).unwrap();
+    std::fs::write(src.path().join("ignored_dir/skip.txt"), "skip\n").unwrap();
+    std::fs::write(src.path().join("scratch.tmp"), "skip\n").unwrap();
+    std::fs::write(src.path().join("sync.txt"), "keep\n").unwrap();
+
+    wait_until_async("non-ignored file mirror", || {
+        dst.path().join("sync.txt").exists()
+    })
+    .await;
+
+    assert!(!dst.path().join("scratch.tmp").exists());
+    assert!(!dst.path().join("ignored_dir/skip.txt").exists());
+
+    drop(c);
+    assert!(h.shutdown().await);
 }

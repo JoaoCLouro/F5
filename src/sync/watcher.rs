@@ -1,11 +1,20 @@
-use crate::daemon::WatchBatch;
-use crate::types::SyncerError;
+use crate::error::SyncerError;
+use crate::sync::should_ignore_path;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
+
+/// Represents a batch of filesystem events to be processed together.
+#[derive(Debug)]
+pub struct WatchBatch {
+    pub source: String,
+    pub destination: String,
+    pub paths: Vec<PathBuf>,
+    pub ignore_patterns: Vec<String>,
+}
 
 /// Handle that manages the background OS watcher thread.
 /// Dropping this handle cleans up the underlying OS event subscription.
@@ -20,18 +29,14 @@ impl DirectoryWatcher {
         ignore_patterns: Vec<String>,
     ) -> Result<(Self, Receiver<Event>), SyncerError> {
         let (tx, rx) = mpsc::channel();
+        let root_for_filter = watch_path.clone();
 
-        // Build the event handler callback to filter events cross-thread
         let event_handler = move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                // Ignore events touching internal database files or user ignore patterns
-                let should_skip = event.paths.iter().any(|path| {
-                    let path_str = path.to_string_lossy();
-                    path_str.contains(".syncer_state")
-                        || ignore_patterns
-                            .iter()
-                            .any(|pattern| path_str.contains(pattern))
-                });
+                let should_skip = event
+                    .paths
+                    .iter()
+                    .any(|path| should_ignore_path(path, Some(&root_for_filter), &ignore_patterns));
 
                 if !should_skip {
                     let _ = tx.send(event);
@@ -39,11 +44,9 @@ impl DirectoryWatcher {
             }
         };
 
-        // Instantiate platform-recommended watcher
         let mut watcher = RecommendedWatcher::new(event_handler, Config::default())
             .map_err(|e| SyncerError::ValidationError(e.to_string()))?;
 
-        // 3. Register path for recursive watching
         watcher
             .watch(&watch_path, RecursiveMode::Recursive)
             .map_err(|e| SyncerError::ValidationError(e.to_string()))?;
@@ -54,10 +57,11 @@ impl DirectoryWatcher {
 
 /// Bridges filesystem events from the OS watcher thread to the async runtime.
 pub fn bridge_watcher_events(
-    rx: std::sync::mpsc::Receiver<notify::Event>,
+    rx: Receiver<Event>,
     tx: Sender<WatchBatch>,
     source: String,
     destination: String,
+    ignore_patterns: Vec<String>,
     debounce: Duration,
 ) {
     while let Ok(first) = rx.recv() {
@@ -86,6 +90,7 @@ pub fn bridge_watcher_events(
             source: source.clone(),
             destination: destination.clone(),
             paths: paths.into_iter().collect(),
+            ignore_patterns: ignore_patterns.clone(),
         };
         if tx.blocking_send(batch).is_err() {
             break;
