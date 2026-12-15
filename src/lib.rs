@@ -10,3 +10,4 @@ pub mod server;
 pub mod state; // new watcher
 pub mod types;
 pub mod watcher;
+pub mod db;

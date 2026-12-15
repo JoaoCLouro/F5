@@ -1,7 +1,11 @@
+use crate::daemon::WatchBatch;
 use crate::types::SyncerError;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use tokio::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 /// Handle that manages the background OS watcher thread.
 /// Dropping this handle cleans up the underlying OS event subscription.
@@ -45,5 +49,46 @@ impl DirectoryWatcher {
             .map_err(|e| SyncerError::ValidationError(e.to_string()))?;
 
         Ok((Self { _watcher: watcher }, rx))
+    }
+}
+
+/// Bridges filesystem events from the OS watcher thread to the async runtime.
+pub fn bridge_watcher_events(
+    rx: std::sync::mpsc::Receiver<notify::Event>,
+    tx: Sender<WatchBatch>,
+    source: String,
+    destination: String,
+    debounce: Duration,
+) {
+    while let Ok(first) = rx.recv() {
+        let mut paths: HashSet<PathBuf> = first.paths.into_iter().collect();
+
+        if !debounce.is_zero() {
+            let deadline = Instant::now() + debounce;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(ev) => paths.extend(ev.paths),
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+
+        if paths.is_empty() {
+            continue;
+        }
+
+        let batch = WatchBatch {
+            source: source.clone(),
+            destination: destination.clone(),
+            paths: paths.into_iter().collect(),
+        };
+        if tx.blocking_send(batch).is_err() {
+            break;
+        }
     }
 }

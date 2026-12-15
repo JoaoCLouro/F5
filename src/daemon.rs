@@ -1,21 +1,18 @@
 use crate::cli::{ControlRequest, ControlResponse};
-use crate::client::{Action, Changes, RequestAction};
-use crate::types::{FileMetaData, SyncerError};
-use crate::watcher::DirectoryWatcher;
+use crate::db::{build_file_delta, get_or_open_db};
+use crate::types::{SyncerError};
+use crate::watcher::{DirectoryWatcher, bridge_watcher_events};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -53,9 +50,9 @@ struct DaemonState {
 }
 
 /// Holds serialized `FileMetaData` and raw file bytes to commit after delivery succeeds.
-struct PendingSnapshot {
-    meta_bytes: Vec<u8>,
-    content_bytes: Vec<u8>,
+pub struct PendingSnapshot {
+    pub meta_bytes: Vec<u8>,
+    pub content_bytes: Vec<u8>,
 }
 
 /// Largest frame (one serialized request or response) either side will accept.
@@ -213,6 +210,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
     Ok(())
 }
 
+/// Decode a request from a byte slice.
 fn decode_request(bytes: &[u8]) -> Result<ControlRequest, String> {
     let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
@@ -220,6 +218,7 @@ fn decode_request(bytes: &[u8]) -> Result<ControlRequest, String> {
         .map_err(|e| format!("Invalid request archive: {e}"))
 }
 
+/// A wrapper around `notify::RecommendedWatcher` that filters events and sends them
 async fn send_response(
     framed: &mut ControlFramed,
     response: &ControlResponse,
@@ -230,6 +229,12 @@ async fn send_response(
     Ok(())
 }
 
+
+
+/// Responsible for handling filesystem events from the OS watcher thread and sending them to the async runtime.
+/// Decides which events to ignore based on the provided ignore patterns and what to do with them.
+/// Spawns a background thread that watches the given path and sends events to the returned channel.
+/// The caller is responsible for filtering events and handling them appropriately.
 async fn handle_client(
     stream: UnixStream,
     state: Arc<DaemonState>,
@@ -380,46 +385,8 @@ async fn shutdown_subsystems(state: &DaemonState) {
     }
 }
 
-fn bridge_watcher_events(
-    rx: std::sync::mpsc::Receiver<notify::Event>,
-    tx: mpsc::Sender<WatchBatch>,
-    source: String,
-    destination: String,
-    debounce: Duration,
-) {
-    while let Ok(first) = rx.recv() {
-        let mut paths: HashSet<PathBuf> = first.paths.into_iter().collect();
-
-        if !debounce.is_zero() {
-            let deadline = Instant::now() + debounce;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match rx.recv_timeout(remaining) {
-                    Ok(ev) => paths.extend(ev.paths),
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        }
-
-        if paths.is_empty() {
-            continue;
-        }
-
-        let batch = WatchBatch {
-            source: source.clone(),
-            destination: destination.clone(),
-            paths: paths.into_iter().collect(),
-        };
-        if tx.blocking_send(batch).is_err() {
-            break;
-        }
-    }
-}
-
+/// Processes a batch of file system events.
+/// Responsible for computing file deltas, sending them to the destination, and committing changes to the database.
 async fn process_watch_batch(
     state: Arc<DaemonState>,
     batch: WatchBatch,
@@ -520,190 +487,6 @@ fn expand_batch_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     expanded.into_iter().collect()
 }
 
-fn get_or_open_db(
-    dbs: &DashMap<PathBuf, sled::Db>,
-    source_root: &Path,
-) -> Result<sled::Db, SyncerError> {
-    if let Some(db) = dbs.get(source_root) {
-        return Ok(db.clone());
-    }
-    let db_path = source_root.join(".syncer_state");
-    let db = sled::open(&db_path).map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-    dbs.insert(source_root.to_path_buf(), db.clone());
-    Ok(db)
-}
-
-fn compute_hash(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn build_file_delta(
-    db: &sled::Db,
-    abs_path: &Path,
-    rel_path: &str,
-) -> Result<Option<(RequestAction, Option<PendingSnapshot>)>, SyncerError> {
-    let snapshots = db
-        .open_tree("snapshots")
-        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-
-    let prev_meta = load_historical_meta(db, rel_path)?;
-
-    // Deletion path: file removed from disk
-    if !abs_path.exists() {
-        let Some(_) = prev_meta else {
-            return Ok(None);
-        };
-
-        let old_text = snapshots
-            .get(rel_path.as_bytes())
-            .map_err(|e| SyncerError::DatabaseError(e.to_string()))?
-            .map(|ivec| String::from_utf8_lossy(&ivec).into_owned())
-            .unwrap_or_default();
-
-        let actions = diff_lines(&old_text, "");
-        return Ok(Some((
-            RequestAction {
-                path: rel_path.to_string(),
-                actions,
-            },
-            None,
-        )));
-    }
-
-    let fs_meta = std::fs::metadata(abs_path)
-        .map_err(|e| SyncerError::Daemon(format!("Failed to stat {}: {e}", abs_path.display())))?;
-
-    if fs_meta.is_dir() {
-        return Ok(None);
-    }
-
-    let size = fs_meta.len();
-    let modified_time = fs_meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // Fast-path: size and mtime match `FileMetaData` in `sled`
-    if let Some(ref prev) = prev_meta {
-        if prev.size == size && prev.modified_time == modified_time {
-            return Ok(None);
-        }
-    }
-
-    let content_bytes = std::fs::read(abs_path)
-        .map_err(|e| SyncerError::Daemon(format!("Failed to read {}: {e}", abs_path.display())))?;
-    let hash = compute_hash(&content_bytes);
-
-    let next_meta = FileMetaData {
-        relative_path: rel_path.to_string(),
-        size,
-        modified_time,
-        hash: hash.clone(),
-    };
-    let meta_bytes = rkyv::to_bytes::<RkyvError>(&next_meta)
-        .map_err(|e| SyncerError::Daemon(format!("Failed to serialize FileMetaData: {e}")))?
-        .to_vec();
-
-    // Content-unchanged path (e.g., `touch` changed mtime only): refresh metadata
-    if let Some(ref prev) = prev_meta {
-        if prev.hash == hash {
-            db.insert(rel_path.as_bytes(), meta_bytes)
-                .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-            return Ok(None);
-        }
-    }
-
-    let old_text = snapshots
-        .get(rel_path.as_bytes())
-        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?
-        .map(|ivec| String::from_utf8_lossy(&ivec).into_owned())
-        .unwrap_or_default();
-    let new_text = String::from_utf8_lossy(&content_bytes);
-
-    let actions = diff_lines(&old_text, &new_text);
-    if actions.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some((
-        RequestAction {
-            path: rel_path.to_string(),
-            actions,
-        },
-        Some(PendingSnapshot {
-            meta_bytes,
-            content_bytes,
-        }),
-    )))
-}
-
-fn load_historical_meta(
-    db: &sled::Db,
-    rel_path: &str,
-) -> Result<Option<FileMetaData>, SyncerError> {
-    let Some(raw) = db
-        .get(rel_path.as_bytes())
-        .map_err(|e| SyncerError::DatabaseError(e.to_string()))?
-    else {
-        return Ok(None);
-    };
-
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    aligned.extend_from_slice(&raw);
-    let meta = rkyv::from_bytes::<FileMetaData, RkyvError>(&aligned)
-        .map_err(|e| SyncerError::DatabaseError(format!("Corrupt FileMetaData archive: {e}")))?;
-    Ok(Some(meta))
-}
-
-fn diff_lines(old_text: &str, new_text: &str) -> Vec<Changes> {
-    let old_lines: Vec<&str> = if old_text.is_empty() {
-        Vec::new()
-    } else {
-        old_text.lines().collect()
-    };
-    let new_lines: Vec<&str> = if new_text.is_empty() {
-        Vec::new()
-    } else {
-        new_text.lines().collect()
-    };
-
-    let max_len = old_lines.len().max(new_lines.len());
-    let mut actions = Vec::new();
-
-    for idx in 0..max_len {
-        let Ok(line) = u16::try_from(idx) else {
-            break;
-        };
-        match (old_lines.get(idx), new_lines.get(idx)) {
-            (Some(&o), Some(&n)) if o != n => actions.push(Changes {
-                line,
-                content: n.to_string(),
-                action: Action::Replace,
-            }),
-            (None, Some(&n)) => actions.push(Changes {
-                line,
-                content: n.to_string(),
-                action: Action::Insert,
-            }),
-            (Some(_), None) => actions.push(Changes {
-                line,
-                content: String::new(),
-                action: Action::Remove,
-            }),
-            _ => {}
-        }
-    }
-
-    actions
-}
-
 /// Delivers serialized `RequestAction` bytes to a peer HTTP endpoint (`POST /load`
 /// by default, or an explicit path such as `http://host:port/send`), or mirrors
 /// locally when `destination` is a filesystem path.
@@ -738,6 +521,8 @@ async fn send_to_destination(
     .map_err(|e| SyncerError::Daemon(format!("Local sync task panicked: {e}")))?
 }
 
+
+/// Bridges daemon and peer over HTTP, sending serialized `RequestAction` bytes to the peer's `/load` endpoint.
 async fn post_rkyv_http(target: &str, payload: &[u8]) -> Result<(), SyncerError> {
     let (authority, route) = match target.split_once('/') {
         Some((host, path)) if !path.is_empty() => (host, format!("/{path}")),
@@ -791,98 +576,5 @@ async fn post_rkyv_http(target: &str, payload: &[u8]) -> Result<(), SyncerError>
         Err(SyncerError::Daemon(format!(
             "Peer {authority}{route} rejected batch: {status_line}"
         )))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn compute_hash_produces_expected_sha256_hex() {
-        assert_eq!(
-            compute_hash(b"hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-    }
-
-    #[test]
-    fn diff_lines_covers_insert_replace_remove_and_noop() {
-        // Initial file insertion
-        let inserted = diff_lines("", "first\nsecond\n");
-        assert_eq!(inserted.len(), 2);
-        assert_eq!(inserted[0].line, 0);
-        assert_eq!(inserted[0].content, "first");
-        assert!(matches!(inserted[0].action, Action::Insert));
-        assert_eq!(inserted[1].line, 1);
-        assert_eq!(inserted[1].content, "second");
-        assert!(matches!(inserted[1].action, Action::Insert));
-
-        // Identical content produces no delta
-        assert!(diff_lines("first\nsecond\n", "first\nsecond\n").is_empty());
-
-        // Line replacement + trailing line removal
-        let edited = diff_lines("first\nsecond\nthird\n", "first\nupdated\n");
-        assert_eq!(edited.len(), 2);
-        assert_eq!(edited[0].line, 1);
-        assert_eq!(edited[0].content, "updated");
-        assert!(matches!(edited[0].action, Action::Replace));
-        assert_eq!(edited[1].line, 2);
-        assert!(matches!(edited[1].action, Action::Remove));
-    }
-
-    #[test]
-    fn build_file_delta_tracks_lifecycle_in_sled() {
-        let dir = tempdir().unwrap();
-        let db = sled::open(dir.path().join(".syncer_state")).unwrap();
-        let snapshots = db.open_tree("snapshots").unwrap();
-        let file = dir.path().join("notes.txt");
-
-        // 1. Untracked deletion is a no-op
-        assert!(build_file_delta(&db, &file, "notes.txt").unwrap().is_none());
-
-        // 2. Initial creation produces Insert actions + PendingSnapshot
-        std::fs::write(&file, "alpha\nbeta\n").unwrap();
-        let (req, snap) = build_file_delta(&db, &file, "notes.txt")
-            .unwrap()
-            .expect("expected delta for newly created file");
-        let snap = snap.expect("expected snapshot for existing file");
-        assert_eq!(req.path, "notes.txt");
-        assert_eq!(req.actions.len(), 2);
-
-        // Commit snapshot (simulating successful delivery)
-        db.insert(b"notes.txt", snap.meta_bytes).unwrap();
-        snapshots.insert(b"notes.txt", snap.content_bytes).unwrap();
-
-        // 3. Unmodified file hits fast-path and returns None
-        assert!(build_file_delta(&db, &file, "notes.txt").unwrap().is_none());
-
-        // 4. Editing line 2 emits a single Replace action
-        std::fs::write(&file, "alpha\ngamma\n").unwrap();
-        let (req, snap) = build_file_delta(&db, &file, "notes.txt")
-            .unwrap()
-            .expect("expected delta for edited file");
-        let snap = snap.expect("expected updated snapshot");
-        assert_eq!(req.actions.len(), 1);
-        assert_eq!(req.actions[0].line, 1);
-        assert_eq!(req.actions[0].content, "gamma");
-        assert!(matches!(req.actions[0].action, Action::Replace));
-
-        db.insert(b"notes.txt", snap.meta_bytes).unwrap();
-        snapshots.insert(b"notes.txt", snap.content_bytes).unwrap();
-
-        // 5. Deleting the file emits Remove actions and `None` snapshot
-        std::fs::remove_file(&file).unwrap();
-        let (req, snap) = build_file_delta(&db, &file, "notes.txt")
-            .unwrap()
-            .expect("expected delta for deleted file");
-        assert!(snap.is_none());
-        assert_eq!(req.actions.len(), 2);
-        assert!(
-            req.actions
-                .iter()
-                .all(|c| matches!(c.action, Action::Remove))
-        );
     }
 }
