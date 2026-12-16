@@ -1,185 +1,207 @@
 # Peer Matchmaking & Synchronization Protocol Specification
 
-**Version:** 1.0.0\
-**Status:** Draft / Architectural Specification
+**Version:** 2.0.0\
+**Status:** Revised Architectural Specification
 
 ---
 
 ## 1. Executive Summary & Architectural Overview
 
-This specification defines a server-mediated peer discovery, connection establishment, and real-time directory synchronization protocol. Rather than relying on static IP configurations or complex peer-to-peer NAT traversal, nodes register with a central **Broker/Relay Server** using their active network endpoints (`IP:Port`) and local watch paths.
+This specification defines a secure, NAT-traversal-friendly peer discovery, authentication, and real-time directory synchronization protocol for `f5`. Rather than relying on inbound client ports, raw OS paths, or unauthenticated session tokens, clients maintain **outbound TLS/WebSocket streams** to a central **Broker/Relay Server** and authenticate using **Ed25519 cryptographic identities**.
 
 ### Core Architectural Principles
 
-1. **Server as Broker & Live Relay:** The central server performs two distinct roles:
-   * **Connection Broker:** Coordinates initial peer discovery, interactive terminal pairing, and session credential issuance.
-   * **Stateless Fan-Out Relay:** Routes real-time filesystem change payloads (`deltas`) from an originating node to one or more linked destination nodes without maintaining persistent offline message queues.
-2. **Client-Scoped Session Hashes:** Upon completing a pairing handshake, the server issues a unique, persistent **Session Hash** to each participating client. This decouples the logical pairing from ephemeral network addresses (`IP:Port`), enabling seamless IP-agnostic reconnection when machines roam or reboot.
-3. **1-to-Many Broadcast Efficiency:** A client watching a directory linked to multiple peers transmits only a **single** upstream delta payload per filesystem event. The server resolves all destination routes mapped to `(ClientHash, OriginDirectory)` and fans out the payload.
-4. **Full-Duplex Default with Future ACLs:** All established pairings operate in **full-duplex** mode (`Peer A <-> Peer B`) by default. Future iterations will introduce server-enforced directional Access Control Lists (ACLs) to selectively restrict outbound propagation from specific clients.
-5. **Fail-Fast Fault Escalation:** The server does not buffer deltas for offline peers. If a target peer becomes unreachable, the server executes a bounded retry and immediately escalates a connection-fault error back to the sender, instructing the sender to shut down its active network sync link.
+1. **Client-Initiated Bidirectional Streams (`wss://`):** Clients never register an inbound `IP:Port` for server-initiated push. Every client daemon opens a persistent outbound TLS WebSocket stream (`wss://server/ws`) to the server. All control messages, pairing events, and delta notifications travel over this outbound socket, working seamlessly behind NAT, CGNAT, firewalls, and roaming mobile networks.
+2. **Cryptographic Node Identity (`NodeID`):** Machine identity is anchored to the local Ed25519 keypair (`src/config/identity.rs`), where `NodeID = client_id_hex(verifying_key)`. Every connection authenticates via a cryptographic challenge-response handshake, and the server persists node keys, folder memberships, and ACLs to durable storage (SQLite / `sled`).
+3. **Strict Separation of `NodeID`, `FolderID`, and Local Paths:**
+   * `NodeID`: Permanent Ed25519-derived machine identity.
+   * `FolderID`: Random 128/256-bit workspace identifier shared among paired peers.
+   * `local_root_path`: Stored **strictly locally** in each client's `config.toml` / `sled` (`FolderID -> PathBuf`). Wire messages only ever transmit `(FolderID, relative_path)`, ensuring cross-OS compatibility (`Linux <-> macOS <-> Windows`) and preventing filesystem layout leakage.
+4. **Headless-Safe, Non-Blocking Pairing UX:** Because the `f5` daemon runs detached (`F5_DAEMON=1`) without a TTY, pairing never blocks HTTP/WS handlers on interactive daemon prompts. Operators pair folders asynchronously via CLI commands (`f5 pair create/join` or `f5 pair pending/approve`).
+5. **Decoupled Fan-Out & Reconcile-on-Reconnect:** Senders receive immediate server receipt ACKs (`ServerAck`) without blocking on offline peers. Offline peers catch up upon reconnection via a bounded revision op-log or full manifest tree reconciliation (`src/sync/reconcile/`), eliminating weakest-link link shutdowns and silent divergence.
+6. **Preconditioned, Content-Addressed Updates:** Mutations carry `(base_hash, new_hash, rev)` preconditions and content-addressed payloads (SHA-256 / BLAKE3) rather than blind line-offset diffs, preventing silent corruption on concurrent edits and supporting arbitrary binary files.
 
 ---
 
-## 2. Pre-Handshake: Endpoint Inspection & Registration
+## 2. Transport, Heartbeats & Cryptographic Authentication
 
-Before initiating or accepting a pairing handshake, nodes inspect their local network bindings and register their presence with the server.
+### 2.1 Outbound Stream & Presence Detection
 
-### 2.1 Local Endpoint Inspection
+1. The client daemon initiates an outbound TLS connection to `wss://<server>/ws`.
+2. Both client and server exchange WebSocket `Ping`/`Pong` heartbeats every `15–30s` to maintain NAT bindings and detect offline peers rapidly without waiting for failed file transfers.
+3. Local CLI diagnostics (`f5 status` / `f5 info`) inspect daemon state via local IPC, reporting connection status, `NodeID`, active `FolderID` mappings, and per-peer sync health.
 
-Both the client and server daemons expose a local CLI diagnostic command (e.g., `status` or `info`) that prints:
+### 2.2 Challenge-Response Handshake
 
-* Active bound IP address and listening port (`IP:Port`)
-* Daemon operational mode (`server` or `client`)
-* Currently active watch directories and stored **Session Hashes**
-
-### 2.2 Server Presence Registration
-
-1. A client daemon connects to the known server `IP:Port`.
-2. The client announces its listening `IP:Port`, local host metadata, and candidate watch directory path(s).
-3. The server records the client in its in-memory active peer registry, making it discoverable for incoming or interactive pairing requests.
-
----
-
-## 3. Connection Establishment Handshake
-
-A client initiates a directory link by sending a connection request to the server. Depending on whether the target peer's IP address is known upfront, the handshake follows **Mode A (Direct)** or **Mode B (Interactive Discovery)**.
-
-### 3.1 Mode A: Direct Handshake (Targeted Destination IP)
-
-*Used when the initiating node knows the exact IP address of the target machine.*
+Every new WebSocket connection or roaming reconnect executes an Ed25519 challenge-response handshake before any pairing or sync frames are accepted:
 
 ```text
-Initiator (Source)                  Server (Broker)                   Target (Destination)
-        |                                  |                                   |
-        |-- 1. ConnectReq(SrcIP, DstIP) -->|                                   |
-        |                                  |-- 2. PairingPrompt(SrcInfo) ----->|
-        |                                  |      [Target Terminal Prompt]     |
-        |                                  |<-- 3. Accept(DstPath) ------------|
-        |<-- 4. Ack(SrcHash) --------------|-- 5. Ack(DstHash) -------------->|
-        |                                  |                                   |
-   [Persist SrcHash]                 [Bind Route]                     [Persist DstHash]
+Client Daemon (NodeID)                            Server (Broker & Relay)
+        |                                                    |
+        |-- 1. Hello(NodeID, VerifyingKey) ----------------->|
+        |                                                    |-- [Generate Nonce + TS]
+        |<-- 2. Challenge(nonce, server_timestamp) ----------|
+        |                                                    |
+  [Sign(nonce || ts || NodeID)]                              |
+        |                                                    |
+        |-- 3. AuthProof(Signature) ------------------------>|
+        |                                                    |-- [Verify Ed25519 Sig]
+        |                                                    |-- [Persist/Load NodeID]
+        |<-- 4. AuthOk(SessionToken, ActiveFolders) ---------|
+        |                                                    |
 ```
 
-1. **Initiation:** The source node sends a `ConnectReq` containing its `IP:Port`, local watch path, and the target peer's `DstIP`.
-2. **Broker Relay:** The server locates `DstIP` in its active peer pool and forwards a `PairingPrompt` containing the initiator's metadata.
-3. **Target Terminal Confirmation:** The target node opens an interactive terminal prompt displaying the incoming pairing request. To accept, the operator confirms the prompt and specifies the local destination directory path.
-4. **Session Hash Issuance:** The server registers the bidirectional route in its routing table, generates a distinct **Session Hash** for each endpoint (`SrcHash` and `DstHash`), and transmits each node's respective hash back to it.
-5. **Local Persistence:** Both nodes save their assigned Session Hash and paired directory path to their local configuration files.
+1. **Hello:** Client sends `Hello(NodeID, VerifyingKey)` where `NodeID == client_id_hex(VerifyingKey)`.
+2. **Challenge:** Server generates a single-use cryptographic `nonce` and `server_timestamp`, returning `Challenge(nonce, server_timestamp)`.
+3. **AuthProof:** Client signs `nonce || server_timestamp || NodeID` using its Ed25519 `SigningKey` and sends `AuthProof(Signature)`.
+4. **Binding & Persistence:** Server verifies the signature against `VerifyingKey` (enforcing key pinning / TOFU if `NodeID` is already registered), binds the active WebSocket stream to `NodeID`, and returns `AuthOk` along with a short-lived `SessionToken` (used for out-of-band HTTP/QUIC blob transfers) and the node's subscribed `FolderID` list.
 
 ---
 
-### 3.2 Mode B: Interactive Discovery Handshake (No Destination IP)
+## 3. Headless-Safe Pairing Workflows
 
-*Used when the initiating node omits a destination IP and selects a peer interactively from the server's active pool.*
+Once authenticated, operators link local directories across machines without exposing raw IP addresses or blocking detached daemons.
+
+### 3.1 Mode A: Invite Token / URI (Recommended Default)
+
+*Used for out-of-band pairing (e.g., copying a short-lived code between terminals or chat).*
 
 ```text
-Initiator (Source)                  Server (Broker)                   Target (Destination)
-        |                                  |                                   |
-        |-- 1. ConnectReq(SrcIP, None) --->|                                   |
-        |<-- 2. PeerList([PeerA, PeerB]) --|                                   |
-        |                                  |                                   |
-  [Terminal Selection]                     |                                   |
-  [Select Peer + Path]                     |                                   |
-        |                                  |                                   |
-        |-- 3. SelectPeer(PeerID, Path) -->|-- 4. Notify/Confirm ------------->|
-        |<-- 5. Ack(SrcHash) --------------|-- 6. Ack(DstHash) -------------->|
-        |                                  |                                   |
-   [Persist SrcHash]                 [Bind Route]                     [Persist DstHash]
+Initiator CLI / Daemon               Server (Durable Store)               Target CLI / Daemon
+         |                                     |                                   |
+  [f5 pair create /dir]                        |                                   |
+         |-- 1. CreateInvite(NodeA, ACLs) ---->|                                   |
+         |                                     |-- [Mint FolderID + Token]         |
+         |<-- 2. InviteCreated(Token, F_ID) ---|                                   |
+  [Print Token: F5-7492-XKQP]                  |                                   |
+         |                                     |          [f5 pair join F5-7492-XKQP /dst]
+         |                                     |<-- 3. RedeemInvite(Token, NodeB) -|
+         |                                     |-- [Validate & Bind Membership]    |
+         |<-- 4. FolderLinked(F_ID, Peers) ----|-- 5. FolderLinked(F_ID, Peers) -->|
+         |                                     |                                   |
+ [Save F_ID -> /dir locally]                   |                 [Save F_ID -> /dst locally]
 ```
 
-1. **Open Initiation:** The source node sends a `ConnectReq` with `DstIP = None`, signaling that it wants to browse available peers.
-2. **Candidate Listing:** The server responds with a `PeerList` payload enumerating currently registered, available machines (`PeerID`, `IP:Port`, and metadata).
-3. **Interactive Terminal Selection:** The initiating client halts to present an interactive terminal menu of available peers. The operator selects the desired target peer and enters the local directory path to synchronize.
-4. **Link Finalization:** The initiator transmits `SelectPeer(PeerID, LocalPath)` to the server. The server confirms the binding with the target node.
-5. **Session Hash Issuance & Persistence:** The server generates and returns `SrcHash` and `DstHash` to the respective nodes, which persist the credentials locally.
+1. **Create Invite:** On Machine A, the operator runs `f5 pair create /path/to/dir [--acl read-write]`. The daemon requests an invite from the server, which mints a new `FolderID` and a single-use, time-bounded token (e.g., `F5-7492-XKQP`, valid for 10 minutes).
+2. **Local Mapping:** Machine A's daemon records `FolderID -> /path/to/dir` in its local `config.toml` / `sled` database and prints the token to the CLI.
+3. **Redeem Invite:** On Machine B, the operator runs `f5 pair join F5-7492-XKQP /other/dir`. Machine B's daemon sends `RedeemInvite(Token, NodeB)` to the server.
+4. **Link Finalization:** The server validates the token, adds `NodeB` to `FolderID` with the granted ACLs, invalidates the token, and pushes `FolderLinked(FolderID, Peers)` over both daemons' active WebSocket streams. Machine B saves `FolderID -> /other/dir` locally and initiates initial tree reconciliation.
 
 ---
 
-## 4. Session Hash Architecture & Roaming Reconnection
+### 3.2 Mode B: Scoped Pending Queue (Targeted Node Request)
 
-### 4.1 Role of the Session Hash
-
-Each client receives a **client-scoped Session Hash** bound on the server to:
-
-* The client's logical identity
-* The specific local watch directory path
-* The set of authorized destination peer routes
-
-### 4.2 IP-Agnostic Reconnection (Roaming Resilience)
-
-Because client machines frequently change IP addresses across reboots or network transitions, the Session Hash eliminates the need to repeat the pairing handshake:
+*Used when pairing with a known `NodeID` within an authenticated Team/Namespace or temporary discoverability window.*
 
 ```text
-Client (New IP)                                  Server (Router)
-      |                                                 |
-      |-- 1. Reconnect(ClientHash, NewIP, NewPort) ---->|
-      |                                                 |-- [Lookup ClientHash]
-      |                                                 |-- [Update Active IP:Port]
-      |<-- 2. ReconnectAck(ActiveRoutes) ---------------|
-      |                                                 |
+Initiator CLI / Daemon               Server (Durable Store)               Target CLI / Daemon
+         |                                     |                                   |
+         |-- 1. PairRequest(TargetNode, F_ID)->|                                   |
+         |                                     |-- [Persist Pending Request]       |
+         |                                     |-- 2. PendingNotice(ReqID) ------->|
+         |<-- 3. RequestQueued(ReqID) ---------|                                   |
+         |                                     |          [f5 pair pending]        |
+         |                                     |          [f5 pair approve <id> /dst]
+         |                                     |<-- 4. ApprovePair(ReqID, NodeB) --|
+         |<-- 5. FolderLinked(F_ID, Peers) ----|-- 6. FolderLinked(F_ID, Peers) -->|
 ```
 
-1. On startup or link recovery, the client reads its stored `ClientHash` from its local configuration file.
-2. The client sends a `Reconnect` frame with `(ClientHash, NewIP, NewPort)` to the server.
-3. The server validates the hash, updates the endpoint's active network address in the routing table, and immediately resumes delta routing.
+1. **Scoped Discovery:** Discovery is strictly scoped to peers sharing an authenticated `Namespace` / `TeamID`, or peers that explicitly run `f5 discover --enable 5m`. Open global peer listings are disallowed.
+2. **Non-Blocking Request:** Initiator sends `PairRequest(TargetNodeID, FolderID)`. The server persists the request in its database and pushes a non-blocking `PendingNotice` to `TargetNodeID` (if online).
+3. **CLI Approval:** At any time, the target operator runs `f5 pair pending` to inspect queued requests and runs `f5 pair approve <req_id> /path/to/dir` (or `f5 pair reject <req_id>`), binding `FolderID -> /path/to/dir` locally and triggering `FolderLinked`.
 
 ---
 
-## 5. Post-Handshake Data Routing & Failure Handling
+## 4. Post-Handshake Data Routing, Reconciliation & Failure Model
 
-### 5.1 Normal Operation: `1-to-N` Fan-Out Delivery
+### 4.1 Decoupled Sender ACK & Per-Peer Fan-Out (`1-to-N`)
 
-When a watched filesystem event occurs on an active node:
+Senders never block on slow or offline peers, and an offline peer never causes healthy links to tear down.
 
 ```text
-Client A (Sender)                 Server (Relay)                  Client B & Client C
-        |                                |                                 |
-        |-- 1. Delta(SrcHash, Dir, Δ) -->|                                 |
-        |                                |-- 2. Resolve (SrcHash + Dir)    |
-        |                                |      -> Targets: [Client B, C]  |
-        |                                |                                 |
-        |                                |-- 3. Forward Δ ---------------->| (Client B)
-        |                                |-- 3. Forward Δ ---------------->| (Client C)
-        |                                |                                 |
-        |                                |<-- 4. Ack ----------------------| (Client B)
-        |                                |<-- 4. Ack ----------------------| (Client C)
-        |<-- 5. SyncOK ------------------|                                 |
+Client A (Writer)               Server (Relay + Op-Log)           Client B (Online)   Client C (Offline)
+        |                                  |                              |                   |
+        |-- 1. Mutate(F_ID, path,          |                              |                   |
+        |       base_h, new_h, rev) ------>|                              |                   |
+        |                                  |-- [Validate ACL + Base]      |                   |
+        |                                  |-- [Append Ring Buffer rev]   |                   |
+        |<-- 2. ServerAck(F_ID, rev) ------|                              |                   |
+        |                                  |                              |                   |
+        |                                  |-- 3. ForwardMutate(rev) ---->|                   |
+        |                                  |-- [Mark NodeC needs_sync] ---|------------------>X
+        |                                  |<-- 4. PeerAck(F_ID, rev) ----|                   |
 ```
 
-1. **Single Upstream Transmission:** Client A sends **one** delta packet tagged with `(SrcHash, OriginDirectory)`.
-2. **Route Resolution:** The server queries its routing table for all destination endpoints linked to `(SrcHash, OriginDirectory)`.
-3. **Parallel Fan-Out:** The server forwards the delta payload to every matched destination (`Client B`, `Client C`, etc.).
-4. **Aggregate Acknowledgment:** Once all target peers apply the filesystem mutation and return `Ack`, the server sends `SyncOK` to Client A.
-5. **Loop Prevention:** State tracking (e.g., `.syncer_state` checksums/timestamps) prevents echoed writes from re-triggering outbound delta events in full-duplex links.
+1. **Immediate Server Receipt ACK:** Client A transmits a mutation frame `(FolderID, rel_path, origin_node_id, base_hash, new_hash, rev)` (along with content-addressed chunks or verified diff). Once the server validates `NodeA`'s write ACL and appends the revision to the folder's bounded log, it immediately replies `ServerAck(FolderID, rev)`.
+2. **Independent Per-Peer Delivery:** The server fans out `ForwardMutate` to all currently connected peers (`Client B`) while marking disconnected peers (`Client C`) as `needs_sync` for `FolderID`. `Client A` continues syncing normally with `Client B`.
 
 ---
 
-### 5.2 Failure Mode: Bounded Retry & Fail-Fast Escalation
+### 4.2 Hybrid Catch-Up: Bounded Op-Log & Tree Reconciliation
 
-The server operates as a **live relay** rather than a store-and-forward message queue. If a destination peer goes offline or experiences network degradation during delivery:
+When an offline peer reconnects—or immediately after two non-empty directories are newly paired—the protocol guarantees convergence without requiring unbounded server disk queues:
 
 ```text
-Client A (Sender)                 Server (Relay)                   Client B (Offline)
-        |                                |                                 |
-        |-- 1. Delta(SrcHash, Dir, Δ) -->|                                 |
-        |                                |-- 2. Forward Δ ------------X    | (Timeout)
-        |                                |-- 3. Bounded Retry --------X    | (Timeout)
-        |                                |                                 |
-        |<-- 4. ErrPeerUnreachable ------|                                 |
-        |       (Action: Shutdown Link)  |                                 |
-   [Teardown Active                      |                                 |
-    Network Sync]                        |                                 |
+Client C (Reconnected)                          Server (Relay)
+        |                                              |
+        |-- 1. Resume(FolderID, last_seen_rev) ------->|
+        |                                              |-- [Check Op-Log Window]
+        |   [Case A: Within Ring Buffer Window]        |
+        |<-- 2a. StreamMissedOps(rev+1 .. latest) -----|
+        |                                              |
+        |   [Case B: Initial Pair or Log Evicted]      |
+        |<-- 2b. RequireManifestReconcile(FolderID) ---|
+        |-- 3. Manifest(rel_path, size, sha256, rev) ->|
+        |<-- 4. ReconcilePlan(PullList, Conflicts) ----|
 ```
 
-1. **Delivery Timeout:** The server forwards the delta to Client B and awaits an acknowledgment within a strict timeout window.
-2. **Bounded Retry:** If no acknowledgment arrives (e.g., due to a transient packet drop), the server executes a brief, bounded retry.
-3. **Fail-Fast Error Escalation:** If the retry also fails—indicating Client B has gone offline or lost connectivity—the server **discards the unacknowledged transit state** (never spooling data to disk) and returns an `ErrPeerUnreachable` response to Client A.
-4. **Client-Side Link Shutdown:** Upon receiving `ErrPeerUnreachable`, Client A **shuts down its active remote sync connection** for that link. This prevents wasted network retries, eliminates unbounded local memory/queue growth, and leaves the link cleanly dormant until a `Reconnect(ClientHash, ...)` handshake re-establishes availability.
+1. **Fast Op-Log Replay:** On reconnect, Client C sends `Resume(FolderID, last_seen_rev)`. If `last_seen_rev` falls within the server's bounded per-folder ring buffer, the server streams only the missed revisions in order.
+2. **Manifest Tree Reconciliation:** On initial pairing (`last_seen_rev = 0`) or if Client C was offline longer than the op-log retention window, the server triggers manifest reconciliation. Client C exchanges its local file manifest `(rel_path, size, sha256, rev)` and uses `src/sync/reconcile/` to fetch only diverged content-addressed blobs and resolve conflicts.
 
 ---
 
-## 6. Lifecycle Management & Future Extensions
+### 4.3 Preconditioned, Content-Addressed Mutations
 
-* **Scoped Link Teardown (`stop`):** Operators can stop or detach a specific pairing by referencing its `SessionHash` or local directory path without terminating the background client daemon or disrupting other active directory watchers.
-* **Directional ACLs (Planned):** Server-side routing entries will support directional flags (e.g., `allow_inbound`, `allow_outbound`) so administrators can convert any full-duplex link into a strict one-way mirror (`Source -> Destination`) without re-pairing nodes.
+To support binary files, large files, and safe concurrent edits across full-duplex links, blind `u16` line-offset diffs are replaced by preconditioned content-addressed updates:
+
+* **Mutation Envelope:**
+
+  ```text
+  (folder_id, rel_path, origin_node_id, base_hash, new_hash, rev, payload_ref)
+  ```
+* **Precondition Verification & Conflict Routing:** Before applying any update to `rel_path`, the receiving client hashes its local file (`current_local_hash`):
+  1. `current_local_hash == new_hash`: **No-op** (file is already converged).
+  2. `current_local_hash == base_hash`: **Safe Fast-Forward**—apply the payload and verify `sha256(result) == new_hash`.
+  3. `current_local_hash != base_hash`: **Conflict Detected**—do not apply line offsets against mismatched base content. Route to the configured `ConflictStrategy` (`newer`, `source`, `dest`, or `manual`, which preserves both versions by writing a `.conflict-<origin_node_id>-<timestamp>` sibling file).
+* **Binary & Large-File Transport:** File contents are transferred as content-addressed chunks (or compressed blobs over authenticated HTTP/QUIC using `SessionToken`) keyed by SHA-256 / BLAKE3 hash. Line-level diffs are permitted only as an optional text optimization and must still pass `sha256(patched) == new_hash` before commit.
+
+---
+
+### 4.4 Two-Layer Echo & Loop Prevention
+
+Full-duplex links prevent infinite write-back loops through coordinated relay and client suppression:
+
+1. **Relay Layer:** The server records `(origin_node_id, op_id)` and strictly enforces a rule never to forward a mutation back to `origin_node_id`.
+2. **Client Layer (Atomic Stage-and-Rename):**
+   * Incoming content is written to a hidden staging path (`.syncer_state/tmp/<uuid>`) and verified against `new_hash`.
+   * The client registers `(rel_path, new_hash)` in an in-memory echo-suppression set.
+   * The client atomically calls `rename()` over the target `rel_path` and immediately updates its local `sled` state.
+   * When the OS filesystem watcher (`notify`) fires for that write, the watcher matches `(rel_path, current_hash)` against the suppression set and drops the echo event without re-uploading.
+
+---
+
+## 5. Security, Directional ACLs & Lifecycle Management
+
+### 5.1 Transport & Application-Layer Security
+
+* **Mandatory TLS:** All control streams (`wss://`) and out-of-band blob transfers (`https://`) require TLS 1.3.
+* **Directional Access Control Lists (ACLs):** The server stores per-member permissions for each `(FolderID, NodeID)` pair:
+  * `ReadWrite`: Full bidirectional sync (default).
+  * `ReadOnly`: Node may receive deltas and reconcile from the folder, but any `Mutate` frames from this `NodeID` are rejected by the server.
+  * `WriteOnly`: Node may push local changes to the folder without receiving remote overwrites.
+* **Optional End-to-End Encryption (E2EE):** For zero-knowledge relay deployments, paired peers derive a shared symmetric `FolderKey` during the handshake via X25519 key exchange authenticated by their Ed25519 keys. File chunks are encrypted client-side before upload, and mutation headers `(folder_id, rel_path, new_hash, rev)` are signed with the writer's Ed25519 `SigningKey` so neither the network nor a compromised relay can read file contents or forge unauthorized writes.
+
+### 5.2 Scoped Lifecycle Management
+
+* **Pause / Resume (`f5 pause <folder>` / `f5 resume <folder>`):** Temporarily suspends watcher uploads or remote downloads for a specific `FolderID` while keeping the underlying WebSocket connection and other watched folders active.
+* **Detach (`f5 unpair <folder>`):** Removes the local `FolderID -> local_root_path` binding and notifies the server to revoke `(FolderID, NodeID)` membership without affecting the daemon process or other pairings.
