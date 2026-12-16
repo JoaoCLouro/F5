@@ -1,5 +1,5 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub struct EventLog {
     pub altered_content: Vec<Alteration>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictStrategy {
     #[serde(rename = "newer")]
     NewerWins,
@@ -87,4 +87,10 @@ pub struct User {
 pub struct RequestInfo {
     pub hash: String,
     pub event: EventLog,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ClientRegistration {
+    pub user_hash: String,
+    pub net: NetInfo,
 }

@@ -1,6 +1,7 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::{fs, io, io::Write, path::Path};
 
 /// Returns the result of hashing the public key of a client.
@@ -10,6 +11,16 @@ pub fn client_id(public_key: &VerifyingKey) -> [u8; 32] {
     h.update(b"f5-client-id-v1");
     h.update(public_key.as_bytes());
     h.finalize().into()
+}
+
+/// Returns the lowercase hex-encoded client identifier derived from `public_key`.
+pub fn client_id_hex(public_key: &VerifyingKey) -> String {
+    let digest = client_id(public_key);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Loads an existing signing key from the specified path

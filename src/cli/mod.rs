@@ -10,6 +10,10 @@ pub enum Command {
     Init {
         #[arg(long, default_value = "config.toml")]
         config_path: String,
+        #[arg(long)]
+        local_config: Option<String>,
+        #[arg(long = "type", value_name = "ROLE")]
+        node_type: Option<String>,
         #[arg(short, long)]
         verbose: bool,
         #[arg(long)]
@@ -51,6 +55,7 @@ pub fn parse_args() -> Result<Command, SyncerError> {
             config_path,
             verbose,
             dry_run,
+            ..
         } => {
             if *verbose {
                 println!("Initializing daemon with config: {config_path}");
@@ -97,15 +102,21 @@ pub fn into_control_request(cmd: Command) -> Result<Option<ControlRequest>, Sync
     match cmd {
         Command::Init {
             config_path,
+            local_config,
+            node_type,
             dry_run,
             ..
         } => {
             if dry_run {
                 return Ok(None);
             }
+            let resolved_local = local_config
+                .or_else(|| std::env::var("F5_LOCAL_CONFIG").ok())
+                .map(|p| normalize_location(&p));
             Ok(Some(ControlRequest::Init {
                 config_path: normalize_location(&config_path),
-                node_type: std::env::var("TYPE").ok(),
+                local_config_path: resolved_local,
+                node_type: node_type.or_else(|| std::env::var("TYPE").ok()),
             }))
         }
 
@@ -164,6 +175,8 @@ mod tests {
     fn dry_run_returns_none_control_request() {
         let init_dry = Command::Init {
             config_path: "config.toml".into(),
+            local_config: None,
+            node_type: None,
             verbose: false,
             dry_run: true,
         };

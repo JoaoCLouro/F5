@@ -72,6 +72,10 @@ impl Harness {
         }
     }
 
+    fn cfg(&self, name: &str) -> String {
+        self._dir.path().join(name).to_string_lossy().into_owned()
+    }
+
     async fn client(&self) -> Client {
         let stream = UnixStream::connect(&self.sock).await.unwrap();
         Framed::new(stream, daemon::codec())
@@ -123,6 +127,7 @@ fn err_msg(resp: ControlResponse) -> String {
 fn init_with_type(path: &str, node_type: Option<&str>) -> ControlRequest {
     ControlRequest::Init {
         config_path: path.to_string(),
+        local_config_path: None,
         node_type: node_type.map(str::to_owned),
     }
 }
@@ -156,8 +161,9 @@ async fn init_replies_with_config_path() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
-    let msg = ok_msg(request(&mut c, &init("/etc/syncer.toml")).await);
-    assert_eq!(msg, "Initialized client with /etc/syncer.toml");
+    let cfg_path = h.cfg("syncer.toml");
+    let msg = ok_msg(request(&mut c, &init(&cfg_path)).await);
+    assert_eq!(msg, format!("Initialized client with {cfg_path}"));
 
     drop(c);
     assert!(h.shutdown().await);
@@ -168,8 +174,9 @@ async fn server_mode_rejects_watch_and_targeted_stop_but_allows_full_stop() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
-    let msg = ok_msg(request(&mut c, &init_server("/etc/server.env")).await);
-    assert_eq!(msg, "Initialized server with /etc/server.env");
+    let srv_cfg = h.cfg("server.toml");
+    let msg = ok_msg(request(&mut c, &init_server(&srv_cfg)).await);
+    assert_eq!(msg, format!("Initialized server with {srv_cfg}"));
 
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
@@ -203,8 +210,8 @@ async fn init_resolves_type_from_config_file_and_rejects_invalid_values() {
     let mut c = h.client().await;
 
     let dir = tempfile::tempdir().unwrap();
-    let empty_cfg = dir.path().join("empty.env");
-    std::fs::write(&empty_cfg, "SERVER_PORT=8080\n").unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "[server]\nport = 8080\n").unwrap();
 
     // Missing TYPE in both CLI request and config file returns an error
     if std::env::var("TYPE").is_err() {
@@ -228,9 +235,9 @@ async fn init_resolves_type_from_config_file_and_rejects_invalid_values() {
     );
     assert!(invalid_err.contains("Invalid TYPE"), "got: {invalid_err}");
 
-    // Fallback to TYPE defined inside the config file when CLI node_type is None
-    let server_cfg = dir.path().join("server.env");
-    std::fs::write(&server_cfg, "TYPE=server\nSERVER_PORT=8080\n").unwrap();
+    // Fallback to `role` defined inside the TOML config file when CLI node_type is None
+    let server_cfg = dir.path().join("server.toml");
+    std::fs::write(&server_cfg, "role = \"server\"\n[server]\nport = 8080\n").unwrap();
     let cfg_path_str = server_cfg.to_string_lossy().into_owned();
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path_str, None)).await);
@@ -246,8 +253,9 @@ async fn multiple_requests_share_one_connection() {
     let mut c = h.client().await;
 
     for i in 0..5 {
-        let msg = ok_msg(request(&mut c, &init(&format!("cfg{i}"))).await);
-        assert_eq!(msg, format!("Initialized client with cfg{i}"));
+        let cfg = h.cfg(&format!("cfg{i}.toml"));
+        let msg = ok_msg(request(&mut c, &init(&cfg)).await);
+        assert_eq!(msg, format!("Initialized client with {cfg}"));
     }
 
     drop(c);
@@ -261,12 +269,14 @@ async fn many_concurrent_clients_are_served() {
     let mut tasks = Vec::new();
     for i in 0..16 {
         let mut c = h.client().await;
+        let cfg = h.cfg(&format!("c{i}.toml"));
         tasks.push(tokio::spawn(async move {
-            ok_msg(request(&mut c, &init(&format!("c{i}"))).await)
+            (cfg.clone(), ok_msg(request(&mut c, &init(&cfg)).await))
         }));
     }
-    for (i, t) in tasks.into_iter().enumerate() {
-        assert_eq!(t.await.unwrap(), format!("Initialized client with c{i}"));
+    for t in tasks {
+        let (cfg, msg) = t.await.unwrap();
+        assert_eq!(msg, format!("Initialized client with {cfg}"));
     }
 
     assert!(h.shutdown().await);
@@ -321,9 +331,9 @@ async fn targeted_stop_keeps_daemon_alive() {
     assert!(err.contains("No matching active watchers"), "got: {err}");
 
     // Same connection and a fresh one must still work.
-    ok_msg(request(&mut c, &init("still-alive")).await);
+    ok_msg(request(&mut c, &init(&h.cfg("still-alive.toml"))).await);
     let mut c2 = h.client().await;
-    ok_msg(request(&mut c2, &init("still-alive-2")).await);
+    ok_msg(request(&mut c2, &init(&h.cfg("still-alive-2.toml"))).await);
 
     drop((c, c2));
     assert!(h.shutdown().await);
@@ -342,7 +352,7 @@ async fn garbage_payload_gets_an_error_reply_and_connection_stays_usable() {
     assert!(msg.contains("Invalid request"), "got: {msg}");
 
     // Same connection keeps working after the bad request.
-    ok_msg(request(&mut c, &init("after-garbage")).await);
+    ok_msg(request(&mut c, &init(&h.cfg("after-garbage.toml"))).await);
 
     drop(c);
     assert!(h.shutdown().await);
@@ -370,7 +380,7 @@ async fn oversized_frame_is_rejected_without_hurting_the_daemon() {
 
     // Other clients are unaffected.
     let mut c = h.client().await;
-    ok_msg(request(&mut c, &init("after-oversized")).await);
+    ok_msg(request(&mut c, &init(&h.cfg("after-oversized.toml"))).await);
 
     drop(c);
     assert!(h.shutdown().await);
@@ -384,7 +394,7 @@ async fn client_disconnecting_mid_session_is_harmless() {
     drop(c);
 
     let mut c2 = h.client().await;
-    ok_msg(request(&mut c2, &init("x")).await);
+    ok_msg(request(&mut c2, &init(&h.cfg("x.toml"))).await);
 
     drop(c2);
     assert!(h.shutdown().await);
@@ -402,7 +412,7 @@ async fn second_daemon_exits_cleanly_while_lock_is_held() {
 
     // The original must be untouched (socket not removed or replaced).
     let mut c = h.client().await;
-    ok_msg(request(&mut c, &init("first-still-serving")).await);
+    ok_msg(request(&mut c, &init(&h.cfg("first-still-serving.toml"))).await);
 
     drop(c);
     assert!(h.shutdown().await);
@@ -422,7 +432,7 @@ async fn daemon_started_during_shutdown_takes_over() {
     h.handle = Some(second);
 
     let mut c2 = h.client().await;
-    ok_msg(request(&mut c2, &init("took-over")).await);
+    ok_msg(request(&mut c2, &init(&h.cfg("took-over.toml"))).await);
 
     drop(c2);
     assert!(h.shutdown().await);
@@ -443,7 +453,8 @@ async fn stale_socket_file_is_replaced() {
 
     let stream = UnixStream::connect(&sock).await.unwrap();
     let mut c = Framed::new(stream, daemon::codec());
-    ok_msg(request(&mut c, &init("recovered")).await);
+    let rec_cfg = dir.path().join("recovered.toml").to_string_lossy().into_owned();
+    ok_msg(request(&mut c, &init(&rec_cfg)).await);
     request(&mut c, &stop_all()).await;
     assert!(handle.join().unwrap());
 }
@@ -459,7 +470,7 @@ async fn daemon_can_be_restarted_after_shutdown() {
     h.handle = Some(handle);
 
     let mut c = h.client().await;
-    ok_msg(request(&mut c, &init("second-life")).await);
+    ok_msg(request(&mut c, &init(&h.cfg("second-life.toml"))).await);
     drop(c);
     assert!(h.shutdown().await);
 }
@@ -531,7 +542,7 @@ fn free_local_addr() -> SocketAddr {
     listener.local_addr().unwrap()
 }
 
-fn write_env_file(dir: &Path, name: &str, contents: &str) -> String {
+fn write_toml_file(dir: &Path, name: &str, contents: &str) -> String {
     let path = dir.join(name);
     std::fs::write(&path, contents).unwrap();
     path.to_string_lossy().into_owned()
@@ -781,10 +792,10 @@ async fn client_init_starts_http_listener_and_accepts_load_requests() {
 
     let client_addr = free_local_addr();
     let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_env_file(
+    let cfg_path = write_toml_file(
         cfg_dir.path(),
-        "client.env",
-        &format!("TYPE=client\nCLIENT_PORT={}\n", client_addr.port()),
+        "client.toml",
+        &format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
     );
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
@@ -819,10 +830,10 @@ async fn server_init_starts_http_listener_and_registers_user_pairs() {
 
     let server_addr = free_local_addr();
     let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_env_file(
+    let cfg_path = write_toml_file(
         cfg_dir.path(),
-        "server.env",
-        &format!("TYPE=server\nSERVER_PORT={}\n", server_addr.port()),
+        "server.toml",
+        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
     );
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
@@ -877,10 +888,10 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
 
     let cfg_dir = tempfile::tempdir().unwrap();
     let client_addr = free_local_addr();
-    let client_cfg = write_env_file(
+    let client_cfg = write_toml_file(
         cfg_dir.path(),
-        "client.env",
-        &format!("TYPE=client\nCLIENT_PORT={}\n", client_addr.port()),
+        "client.toml",
+        &format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
     );
 
     // 1. Start in client mode with an active directory watch
@@ -899,10 +910,10 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
 
     // 2. Re-initialize the running daemon into server mode
     let server_addr = free_local_addr();
-    let server_cfg = write_env_file(
+    let server_cfg = write_toml_file(
         cfg_dir.path(),
-        "server.env",
-        &format!("TYPE=server\nSERVER_PORT={}\n", server_addr.port()),
+        "server.toml",
+        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
     );
     let msg = ok_msg(request(&mut c, &init_with_type(&server_cfg, Some("server"))).await);
     assert_eq!(msg, format!("Initialized server with {server_cfg}"));
@@ -941,17 +952,17 @@ fn cli_init_starts_client_and_server_from_type_env() {
         l.local_addr().unwrap().port()
     };
 
-    let client_env = cfg_dir.path().join("client.env");
-    std::fs::write(&client_env, format!("CLIENT_PORT={client_port}\n")).unwrap();
+    let client_cfg = cfg_dir.path().join("client.toml");
+    std::fs::write(&client_cfg, format!("[client]\nport = {client_port}\n")).unwrap();
 
-    let server_env = cfg_dir.path().join("server.env");
-    std::fs::write(&server_env, format!("SERVER_PORT={server_port}\n")).unwrap();
+    let server_cfg = cfg_dir.path().join("server.toml");
+    std::fs::write(&server_cfg, format!("[server]\nport = {server_port}\n")).unwrap();
 
     // 1. Missing TYPE fails with non-zero exit status
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env_remove("TYPE")
-        .args(["init", "--config-path", client_env.to_str().unwrap()])
+        .args(["init", "--config-path", client_cfg.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("Missing TYPE"));
@@ -960,7 +971,7 @@ fn cli_init_starts_client_and_server_from_type_env() {
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("TYPE", "client")
-        .args(["init", "--config-path", client_env.to_str().unwrap()])
+        .args(["init", "--config-path", client_cfg.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains("Initialized client with"));
@@ -969,7 +980,7 @@ fn cli_init_starts_client_and_server_from_type_env() {
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("TYPE", "server")
-        .args(["init", "--config-path", server_env.to_str().unwrap()])
+        .args(["init", "--config-path", server_cfg.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains("Initialized server with"));
@@ -1031,4 +1042,139 @@ async fn watch_respects_toml_ignore_patterns() {
 
     drop(c);
     assert!(h.shutdown().await);
+}
+
+#[tokio::test]
+async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch() {
+    let server_runtime = tempfile::tempdir().unwrap();
+    let client_runtime = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+
+    let server_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let client_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let shared_cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &shared_cfg_path,
+        format!(
+            "conflict_strategy = \"source\"\nignore_patterns = [\".git\"]\n\n[client]\nport = {client_port}\n\n[server]\nport = {server_port}\n"
+        ),
+    )
+    .unwrap();
+
+    let server_local_path = cfg_dir.path().join("server.local.toml");
+    std::fs::write(&server_local_path, "role = \"server\"\n").unwrap();
+
+    let client_local_path = cfg_dir.path().join("client.local.toml");
+    std::fs::write(&client_local_path, "role = \"client\"\n").unwrap();
+
+    // 1. Start server daemon with IP_ADD=127.0.0.1 -> registers [server].ip in shared config.toml
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", server_runtime.path())
+        .env("IP_ADD", "127.0.0.1")
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            server_local_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Initialized server with"));
+
+    let after_server = f5::config::load_toml_config(&shared_cfg_path).unwrap();
+    assert_eq!(after_server.server.ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(after_server.server.port, Some(server_port));
+
+    // 2. Start client daemon on 127.0.0.1 -> registers [client].ip + [client].user_hash in shared config.toml
+    //    and registers with the server via POST /clients
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", client_runtime.path())
+        .env("IP_ADD", "127.0.0.1")
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            client_local_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Initialized client with"));
+
+    let after_client_1 = f5::config::load_toml_config(&shared_cfg_path).unwrap();
+    assert_eq!(after_client_1.client.ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(after_client_1.client.port, Some(client_port));
+    let user_hash = after_client_1
+        .client
+        .user_hash
+        .clone()
+        .expect("client user_hash must be persisted in shared config");
+    assert_eq!(user_hash.len(), 64);
+
+    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let (status, body) =
+        send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
+    assert_eq!(status, 200);
+    let net_1 = f5::protocol::decode_rkyv::<NetInfo>(&body).unwrap();
+    assert_eq!(net_1.ip, "127.0.0.1");
+    assert_eq!(net_1.port, client_port);
+
+    // 3. Stop client, switch its IP to 127.0.0.2, and re-init -> same user_hash re-attaches on server
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", client_runtime.path())
+        .arg("stop")
+        .assert()
+        .success();
+
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", client_runtime.path())
+        .env("IP_ADD", "127.0.0.2")
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            client_local_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let after_client_2 = f5::config::load_toml_config(&shared_cfg_path).unwrap();
+    assert_eq!(after_client_2.client.ip.as_deref(), Some("127.0.0.2"));
+    assert_eq!(
+        after_client_2.client.user_hash.as_deref(),
+        Some(user_hash.as_str())
+    );
+    assert_eq!(
+        after_client_2.conflict_strategy,
+        f5::protocol::sync::ConflictStrategy::SourceWins
+    );
+    assert_eq!(after_client_2.ignore_patterns, vec![".git"]);
+
+    let (status2, body2) =
+        send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
+    assert_eq!(status2, 200);
+    let net_2 = f5::protocol::decode_rkyv::<NetInfo>(&body2).unwrap();
+    assert_eq!(net_2.ip, "127.0.0.2");
+    assert_eq!(net_2.port, client_port);
+
+    // Clean up both daemons
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", client_runtime.path())
+        .arg("stop")
+        .assert()
+        .success();
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", server_runtime.path())
+        .arg("stop")
+        .assert()
+        .success();
 }

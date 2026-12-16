@@ -17,6 +17,7 @@ pub fn codec() -> LengthDelimitedCodec {
 pub enum ControlRequest {
     Init {
         config_path: String,
+        local_config_path: Option<String>,
         node_type: Option<String>,
     },
     Watch {

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -75,8 +75,12 @@ async fn dispatch_request(req: ControlRequest, state: &DaemonState) -> (ControlR
     match req {
         ControlRequest::Init {
             config_path,
+            local_config_path,
             node_type,
-        } => (handle_init(state, config_path, node_type).await, false),
+        } => (
+            handle_init(state, config_path, local_config_path, node_type).await,
+            false,
+        ),
 
         ControlRequest::Watch {
             source,
@@ -106,10 +110,12 @@ async fn dispatch_request(req: ControlRequest, state: &DaemonState) -> (ControlR
 async fn handle_init(
     state: &DaemonState,
     config_path: String,
+    local_config_path: Option<String>,
     node_type: Option<String>,
 ) -> ControlResponse {
     let cfg = PathBuf::from(&config_path);
-    let role = match resolve_node_role(&cfg, node_type.as_deref()) {
+    let local_cfg = local_config_path.map(PathBuf::from);
+    let role = match resolve_node_role(&cfg, local_cfg.as_deref(), node_type.as_deref()) {
         Ok(role) => role,
         Err(msg) => return ControlResponse::Err(msg),
     };
@@ -126,10 +132,12 @@ async fn handle_init(
     }
 
     let cfg_for_task = cfg.clone();
+    let (ready_tx, ready_rx) = oneshot::channel();
     let handler = match role {
-        NodeRole::Client => tokio::spawn(serve_client(cfg_for_task)),
-        NodeRole::Server => tokio::spawn(build_server(cfg_for_task)),
+        NodeRole::Client => tokio::spawn(serve_client(cfg_for_task, local_cfg, Some(ready_tx))),
+        NodeRole::Server => tokio::spawn(build_server(cfg_for_task, local_cfg, Some(ready_tx))),
     };
+    let _ = ready_rx.await;
 
     *guard = Some(ServiceRuntime {
         role,

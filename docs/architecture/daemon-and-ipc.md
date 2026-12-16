@@ -41,7 +41,7 @@ Both CLI and daemon share `protocol::ipc::codec()` ([src/protocol/ipc.rs](../../
 
 The daemon runs a single active `ServiceRuntime` (`NodeRole::Client` or `NodeRole::Server`) managed in [src/daemon/control.rs](../../src/daemon/control.rs):
 
-- **`ControlRequest::Init`**: Resolves `NodeRole` (`cli_node_type` -> config file `TYPE` -> process `TYPE`). Aborts any previous `ServiceRuntime` task and awaits it. When switching to `NodeRole::Server`, it also clears all active `watchers` and cached `dbs`.
+- **`ControlRequest::Init`**: Resolves `NodeRole` (`cli_node_type` -> local override TOML -> shared TOML `role` -> daemon `TYPE` env var), registers the active IP (and client `user_hash`) into the shared TOML file, and binds the HTTP listener before replying. Aborts any previous `ServiceRuntime` task and awaits it. When switching to `NodeRole::Server`, it also clears all active `watchers` and cached `dbs`.
 - **`ControlRequest::Watch`**: Rejected in `Server` mode (`"Server mode only supports init and stop"`). Otherwise spawns a `DirectoryWatcher`, registers a per-`(source, destination)` `sync_lock`, and bridges events on a blocking worker thread.
 - **`ControlRequest::Stop`**:
   - `source: None, destination: None` shuts down all watchers, DB handles, and the active `ServiceRuntime`, then exits the daemon loop (allowed in both Client and Server modes).

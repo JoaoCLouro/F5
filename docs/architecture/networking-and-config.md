@@ -2,15 +2,22 @@
 
 ## 1. Configuration Model ([src/config/](../../src/config/mod.rs))
 
-`f5` currently uses two configuration formats depending on the command:
+`f5` uses a single shared TOML configuration file (`config.toml`) across `init`, `watch`, `client`, and `server`, with an optional node-local TOML override (`--local-config`, `F5_LOCAL_CONFIG`, or sibling `<stem>.local.toml`) and runtime environment variable overrides (`TYPE`, `CLIENT_PORT`, `SERVER_PORT`, `IP_ADD`) for fields that should not be shared across nodes:
 
-- **`.env` files (via `dotenvy`) for node role and ports:**
-  - Used by `ControlRequest::Init`, `net::client::serve_client`, and `net::server::build_server`.
-  - Variables: `TYPE` (`client` | `server`), `CLIENT_PORT` (default `3000`), `SERVER_PORT` (default `8080`).
-  - `config::read_env_file()` parses the `.env` file with `dotenvy::from_path_iter` instead of calling `dotenvy::from_path_override` on global process state. That keeps concurrent in-process daemon tests isolated while still falling back to `std::env::var`.
-- **`.toml` files (via `toml` + `serde`) for sync rules:**
-  - `TomlConfig` defines `conflict_strategy` (`newer` | `manual` | `source` | `dest`) and `ignore_patterns`.
-  - `ControlRequest::Watch` calls `config::load_watch_ignore_patterns(&config_path)`. When `config_path` ends in `.toml` and exists, its `ignore_patterns` are passed to `DirectoryWatcher` and `expand_batch_paths`; missing files or `.env` paths yield an empty list instead of failing.
+- **Shared TOML config (`TomlConfig` / `SharedConfig`):**
+  - Sync rules: `conflict_strategy` (`newer` | `manual` | `source` | `dest`) and `ignore_patterns`.
+  - `[client]` table: `ip`, `port` (default `3000`), and `user_hash` (persistent 64-char hex client identity hash).
+  - `[server]` table: `ip`, `port` (default `8080`).
+  - Optional top-level `role` (`client` | `server`, aliased as `type`) for single-node setups.
+- **Per-service local override (`LocalConfig`):**
+  - Only holds node-local settings (`role` / `type`, optional local `port` override, and private `key_path`) so shared sync rules and peer endpoints are not duplicated.
+- **Role, Port, IP & Identity Registration on `init`:**
+  - `resolve_node_role()` resolves role in priority order: CLI `--type` / `TYPE` -> local override TOML -> shared TOML `role` -> daemon `TYPE` env var.
+  - `resolve_port()` resolves ports in priority order: `CLIENT_PORT`/`SERVER_PORT` env var -> local override `port` -> `[client].port`/`[server].port` -> default (`3000`/`8080`).
+  - `resolve_bind_ip()` resolves the bind IP in priority order: `IP_ADD` env var -> `local_ip_address::local_ip()` -> configured `[client].ip`/`[server].ip` fallback.
+  - On `server` init, `register_server_config()` persists `[server].ip` and `[server].port` into the shared TOML file atomically.
+  - On `client` init, `resolve_or_create_client_user_hash()` preserves any existing `[client].user_hash` or derives a deterministic SHA-256 `client_id_hex` from the node's local Ed25519 `SigningKey` (`client.key`, mode `0o600`), `register_client_config()` persists `[client].ip`, `[client].port`, and `[client].user_hash` into the shared TOML file, and if `[server].ip` is present, the client best-effort registers/re-attaches via `POST /clients` so an IP switch reconnects to prior server state.
+- **Watch ignore rules:** `ControlRequest::Watch` calls `config::load_watch_ignore_patterns(&config_path)` directly on the shared TOML file (returning an empty list when the file is missing).
 
 ### Node Identity ([src/config/identity.rs](../../src/config/identity.rs))
 
@@ -30,6 +37,8 @@ Both HTTP nodes bind to `local_ip_address::local_ip()` on their configured port 
 
 - **`GET /`**: Health check returning `"Server serving"`.
 - **`POST /users`**: Decodes an `rkyv`-serialized `(User, User)` pair, hashes the raw payload bytes with SHA-256 as the session key, and inserts into `UserPool` (`201 Created` for new, `200 OK` if already present, `400 Bad Request` on invalid `rkyv`).
+- **`POST /clients`**: Decodes an `rkyv`-serialized `ClientRegistration` (`user_hash`, `NetInfo`) and inserts or updates `ClientPool` (`201 Created` for new, `200 OK` when updating an existing `user_hash`, also updating any matching `NetInfo` entries in `UserPool`).
+- **`GET /clients/{hash}`**: Returns the `rkyv`-encoded `NetInfo` registered for `hash` (`200 OK` or `404 Not Found`).
 - **`POST /quit/{hash}`**: Removes a registered pair (`200 OK` or `404 Not Found`).
 - **`POST /send`**: Placeholder endpoint currently returning `501 Not Implemented`.
 
