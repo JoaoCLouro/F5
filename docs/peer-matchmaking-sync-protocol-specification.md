@@ -205,3 +205,32 @@ Full-duplex links prevent infinite write-back loops through coordinated relay an
 
 * **Pause / Resume (`f5 pause <folder>` / `f5 resume <folder>`):** Temporarily suspends watcher uploads or remote downloads for a specific `FolderID` while keeping the underlying WebSocket connection and other watched folders active.
 * **Detach (`f5 unpair <folder>`):** Removes the local `FolderID -> local_root_path` binding and notifies the server to revoke `(FolderID, NodeID)` membership without affecting the daemon process or other pairings.
+
+---
+
+## 6. Current Implementation Status & Planned Improvements
+
+The v2.0.0 protocol logic (`protocol::wire`, `sync::apply`, `net::server::{store, broker}`, `net::client::session`, daemon control handlers, and CLI commands) is implemented using the crate's existing zero-extra-dependency stack. The following gaps and next improvements remain between the current build and the full target specification:
+
+### 6.1 Transport Upgrade: TLS 1.3 / `wss://` (Gap vs. Sections 1, 2.1, 5.1)
+
+* **Current state:** The bidirectional control stream runs length-delimited `rkyv` frames over plaintext TCP (`server.protocol_port`), and blob transfers run over plaintext HTTP/1.1 (`PUT/GET /blobs/{hash}`).
+* **Planned upgrade:** Add `tokio-rustls` (TLS 1.3), `axum`'s `ws` feature, and `tokio-tungstenite` so all control frames travel over a single `wss://<server>/ws` endpoint and blobs over `https://` on the same port. This encrypts traffic in transit, prevents MITM attacks, and simplifies NAT/firewall/reverse-proxy setup by eliminating the separate `protocol_port`.
+
+### 6.2 Wiring `DirectoryWatcher` into `ClientSession::push_mutation`
+
+* **Current state:** `daemon::pipeline` still drives the legacy `RequestAction` line-diff transport (`send_to_destination`). Remote v2.0.0 updates are applied via `sync::apply::apply_mutation` and populate `ClientSession::echo_suppressor()`, while local watcher events are not yet routed to `ClientSession::push_mutation`.
+* **Planned upgrade:** When a watched directory matches a paired `FolderID` in `ClientSession`, route debounced `WatchBatch` events through a new v2.0.0 push path:
+  1. Skip the folder if `paused` is `true` or ACL is `ReadOnly`.
+  2. Hash the changed file (or `None` on deletion) and check `echo_suppressor().check_and_consume(folder_id, rel_path, current_hash)` so remote-applied writes are dropped without re-uploading.
+  3. Look up the previous committed hash (`base_hash`) in the local `sled` store.
+  4. Upload blob bytes (if any) via `ClientSession::upload_blob` and send `ClientSession::push_mutation`.
+  5. Commit the updated `FileMetaData` (and `last_seen_rev`) only after `ServerAck` succeeds, preserving commit-after-delivery crash safety.
+
+### 6.3 Additional Planned Hardening & Features
+
+* **Automatic Reconnect & Heartbeat Timeout:** Wrap `ClientSession` in a supervisor with jittered exponential backoff and dead-peer timeout detection on missed `Ping`/`Pong` frames.
+* **Replay-Window & Abuse Controls:** Enforce bounded skew on `server_timestamp` during handshake, per-node rate limiting, and session token revocation on `Unpair`/disconnect.
+* **Streaming / Chunked Blob Transfers:** Replace whole-file buffered HTTP transfers (`MAX_BLOB_SIZE = 64 MiB`) with streaming bodies and content-addressed fixed-size chunks (1–4 MiB) for large files, resumable transfers, and deduplication.
+* **Optional E2EE & Signed Mutation Headers (Section 5.1):** Add `x25519-dalek` and `chacha20poly1305` for client-side folder encryption and Ed25519 signatures over `(folder_id, rel_path, new_hash, rev)`.
+* **Conflict Edge Cases & Server-Side Audit:** Handle remote-delete vs. local-modify explicitly under `ManualPrompt`, and add optional server-side `base_hash` optimistic concurrency tracking / audit history.
