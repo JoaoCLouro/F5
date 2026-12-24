@@ -1,13 +1,17 @@
 pub mod routes;
+pub mod session;
 
 use crate::config::{
-    DEFAULT_SERVER_PORT, NodeRole, load_local_config, load_toml_config, register_client_config,
-    resolve_bind_ip, resolve_or_create_client_user_hash, resolve_port,
+    DEFAULT_SERVER_PORT, NodeRole, identity, load_local_config, load_toml_config,
+    register_client_config, resolve_bind_ip, resolve_client_key_path,
+    resolve_or_create_client_user_hash, resolve_port,
 };
 use crate::protocol::encode_rkyv;
 use crate::protocol::sync::{ClientRegistration, NetInfo, RequestAction};
+use crate::sync::STATE_DIR_NAME;
 use crate::sync::transport::post_rkyv_http;
 use routes::build_client;
+use session::{ClientSession, fetch_protocol_port};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -16,6 +20,7 @@ use std::time::Duration;
 use tokio::{
     net::TcpListener,
     sync::{
+        RwLock,
         mpsc::{Receiver, Sender, channel},
         oneshot,
     },
@@ -32,6 +37,16 @@ pub async fn serve_client(
     config_path: PathBuf,
     local_config_path: Option<PathBuf>,
     ready: Option<oneshot::Sender<()>>,
+) {
+    serve_client_with_session(config_path, local_config_path, ready, None).await;
+}
+
+/// Starts the client HTTP node and optionally establishes a broker `ClientSession` if a server is configured.
+pub async fn serve_client_with_session(
+    config_path: PathBuf,
+    local_config_path: Option<PathBuf>,
+    ready: Option<oneshot::Sender<()>>,
+    session_slot: Option<Arc<RwLock<Option<ClientSession>>>>,
 ) {
     let shared_cfg = match load_toml_config(&config_path) {
         Ok(cfg) => cfg,
@@ -122,6 +137,48 @@ pub async fn serve_client(
     ) {
         let server_port = shared_cfg.server.port.unwrap_or(DEFAULT_SERVER_PORT);
         try_attach_to_server(server_ip, server_port, hash, ip, port).await;
+
+        if let Some(slot) = session_slot {
+            let key_path =
+                resolve_client_key_path(&config_path, local_config_path.as_deref(), &local_cfg);
+            if let Some(dir) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(signing_key) = identity::load_or_create_key(&key_path) {
+                let http_authority = format_authority(server_ip, server_port);
+                let proto_port = match shared_cfg.server.protocol_port {
+                    Some(p) if p > 0 => Some(p),
+                    _ => tokio::time::timeout(
+                        Duration::from_millis(500),
+                        fetch_protocol_port(&http_authority),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                };
+                if let Some(pp) = proto_port {
+                    let proto_addr = format_authority(server_ip, pp);
+                    let folders_path = config_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.join(STATE_DIR_NAME).join("folders.toml"))
+                        .unwrap_or_else(|| PathBuf::from(STATE_DIR_NAME).join("folders.toml"));
+                    if let Ok(Ok(session)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        ClientSession::connect(
+                            http_authority,
+                            proto_addr,
+                            signing_key,
+                            folders_path,
+                        ),
+                    )
+                    .await
+                    {
+                        *slot.write().await = Some(session);
+                    }
+                }
+            }
+        }
     }
 
     if let Some(tx) = ready {
@@ -133,6 +190,14 @@ pub async fn serve_client(
     }
 }
 
+/// Formats an IP/hostname and port into an HTTP/TCP authority string (bracketing IPv6 addresses).
+fn format_authority(ip: &str, port: u16) -> String {
+    match ip.parse::<IpAddr>() {
+        Ok(addr) => SocketAddr::new(addr, port).to_string(),
+        Err(_) => format!("{ip}:{port}"),
+    }
+}
+
 async fn try_attach_to_server(
     server_ip: &str,
     server_port: u16,
@@ -140,10 +205,7 @@ async fn try_attach_to_server(
     client_ip: IpAddr,
     client_port: u16,
 ) {
-    let authority = match server_ip.parse::<IpAddr>() {
-        Ok(addr) => SocketAddr::new(addr, server_port).to_string(),
-        Err(_) => format!("{server_ip}:{server_port}"),
-    };
+    let authority = format_authority(server_ip, server_port);
     let target = format!("{authority}/clients");
     let reg = ClientRegistration {
         user_hash: user_hash.to_string(),

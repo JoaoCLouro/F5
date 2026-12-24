@@ -30,6 +30,56 @@ pub enum ControlRequest {
         source: Option<String>,
         destination: Option<String>,
     },
+    /// Mode A: create a single-use invite token for a local directory.
+    PairCreate {
+        path: String,
+        acl: String,
+        ttl_secs: u64,
+        config_path: String,
+    },
+    /// Mode A: redeem an invite token and bind its `FolderID` locally.
+    PairJoin {
+        token: String,
+        path: String,
+        config_path: String,
+    },
+    /// Mode B: list queued pairing requests addressed to this node.
+    PairPending,
+    /// Mode B: approve a pending pairing request and bind its `FolderID` locally.
+    PairApprove {
+        req_id: String,
+        path: String,
+        config_path: String,
+    },
+    /// Mode B: reject a pending pairing request.
+    PairReject {
+        req_id: String,
+    },
+    /// Mode B: send a targeted pairing request to a discoverable peer `NodeID`.
+    PairRequest {
+        target_node_id: String,
+        folder_id: String,
+        acl: String,
+        ttl_secs: u64,
+    },
+    /// Temporarily mark this node discoverable for targeted pairing.
+    Discover {
+        ttl_secs: u64,
+    },
+    /// Suspend sync for a single `FolderID` without disconnecting.
+    PauseFolder {
+        folder_id: String,
+    },
+    /// Resume sync for a paused `FolderID` and request missed ops.
+    ResumeFolder {
+        folder_id: String,
+    },
+    /// Remove a local `FolderID` binding and revoke server membership.
+    Unpair {
+        folder_id: String,
+    },
+    /// Inspect daemon role, watchers, `NodeID`, broker connection, and folders.
+    Status,
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]

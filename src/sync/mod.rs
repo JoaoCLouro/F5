@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod diff;
 pub mod hash;
 pub mod reconcile;
@@ -7,7 +8,7 @@ pub mod watcher;
 
 use std::path::Path;
 
-pub const STATE_DIR_NAME: &str = ".syncer_state";
+pub use crate::protocol::wire::STATE_DIR_NAME;
 
 /// Returns `true` when `path` points inside internal state storage or matches any ignore pattern.
 /// When `root` is provided, `ignore_patterns` are matched against the path relative to `root`

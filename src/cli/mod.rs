@@ -5,6 +5,48 @@ use crate::protocol::ipc::ControlRequest;
 use clap::{Parser, Subcommand};
 use std::path::Path;
 
+/// Subcommands for headless-safe folder pairing (Mode A invites and Mode B pending queue).
+#[derive(Debug, Clone, Subcommand)]
+pub enum PairCommand {
+    /// Create a single-use invite token for a local directory.
+    Create {
+        path: String,
+        #[arg(long, default_value = "read-write")]
+        acl: String,
+        #[arg(long, default_value = "600")]
+        ttl: u64,
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
+    },
+    /// Redeem an invite token and bind it to a local directory.
+    Join {
+        token: String,
+        path: String,
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
+    },
+    /// List pending targeted pairing requests.
+    Pending,
+    /// Approve a pending pairing request.
+    Approve {
+        req_id: String,
+        path: String,
+        #[arg(long, default_value = "config.toml")]
+        config_path: String,
+    },
+    /// Reject a pending pairing request.
+    Reject { req_id: String },
+    /// Send a targeted pairing request to a discoverable peer NodeID.
+    Request {
+        target_node_id: String,
+        folder_id: String,
+        #[arg(long, default_value = "read-write")]
+        acl: String,
+        #[arg(long, default_value = "3600")]
+        ttl: u64,
+    },
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     Init {
@@ -37,6 +79,30 @@ pub enum Command {
         source: Option<String>,
         destination: Option<String>,
     },
+
+    /// Headless-safe folder pairing commands.
+    Pair {
+        #[command(subcommand)]
+        action: PairCommand,
+    },
+
+    /// Temporarily mark this node discoverable for targeted pairing.
+    Discover {
+        #[arg(long, default_value = "300")]
+        enable: u64,
+    },
+
+    /// Pause synchronization for a single FolderID.
+    Pause { folder_id: String },
+
+    /// Resume synchronization for a paused FolderID.
+    Resume { folder_id: String },
+
+    /// Detach a FolderID locally and revoke membership on the server.
+    Unpair { folder_id: String },
+
+    /// Show daemon status, NodeID, broker connection, and paired folders.
+    Status,
 }
 
 #[derive(Parser)]
@@ -90,7 +156,13 @@ pub fn parse_args() -> Result<Command, SyncerError> {
             }
         }
 
-        Command::Stop { .. } => {}
+        Command::Stop { .. }
+        | Command::Pair { .. }
+        | Command::Discover { .. }
+        | Command::Pause { .. }
+        | Command::Resume { .. }
+        | Command::Unpair { .. }
+        | Command::Status => {}
     }
 
     Ok(cli.event)
@@ -146,6 +218,57 @@ pub fn into_control_request(cmd: Command) -> Result<Option<ControlRequest>, Sync
             source: source.map(|p| normalize_location(&p)),
             destination: destination.map(|p| normalize_location(&p)),
         })),
+
+        Command::Pair { action } => match action {
+            PairCommand::Create {
+                path,
+                acl,
+                ttl,
+                config_path,
+            } => Ok(Some(ControlRequest::PairCreate {
+                path: normalize_location(&path),
+                acl,
+                ttl_secs: ttl,
+                config_path: normalize_location(&config_path),
+            })),
+            PairCommand::Join {
+                token,
+                path,
+                config_path,
+            } => Ok(Some(ControlRequest::PairJoin {
+                token,
+                path: normalize_location(&path),
+                config_path: normalize_location(&config_path),
+            })),
+            PairCommand::Pending => Ok(Some(ControlRequest::PairPending)),
+            PairCommand::Approve {
+                req_id,
+                path,
+                config_path,
+            } => Ok(Some(ControlRequest::PairApprove {
+                req_id,
+                path: normalize_location(&path),
+                config_path: normalize_location(&config_path),
+            })),
+            PairCommand::Reject { req_id } => Ok(Some(ControlRequest::PairReject { req_id })),
+            PairCommand::Request {
+                target_node_id,
+                folder_id,
+                acl,
+                ttl,
+            } => Ok(Some(ControlRequest::PairRequest {
+                target_node_id,
+                folder_id,
+                acl,
+                ttl_secs: ttl,
+            })),
+        },
+
+        Command::Discover { enable } => Ok(Some(ControlRequest::Discover { ttl_secs: enable })),
+        Command::Pause { folder_id } => Ok(Some(ControlRequest::PauseFolder { folder_id })),
+        Command::Resume { folder_id } => Ok(Some(ControlRequest::ResumeFolder { folder_id })),
+        Command::Unpair { folder_id } => Ok(Some(ControlRequest::Unpair { folder_id })),
+        Command::Status => Ok(Some(ControlRequest::Status)),
     }
 }
 

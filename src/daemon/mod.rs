@@ -4,6 +4,7 @@ pub mod pipeline;
 
 use crate::config::NodeRole;
 use crate::error::SyncerError;
+use crate::net::client::session::ClientSession;
 use crate::sync::watcher::{DirectoryWatcher, WatchBatch};
 use dashmap::DashMap;
 use lock::{SocketGuard, acquire_lock};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
 
 pub use crate::protocol::ipc::{MAX_FRAME_LEN, codec};
@@ -34,6 +35,7 @@ pub(crate) struct WatchEntry {
 
 pub(crate) struct DaemonState {
     pub(crate) runtime: Mutex<Option<ServiceRuntime>>,
+    pub(crate) session: Arc<RwLock<Option<ClientSession>>>,
     pub(crate) watchers: DashMap<(String, String), WatchEntry>,
     pub(crate) dbs: DashMap<PathBuf, sled::Db>,
     pub(crate) fs_tx: mpsc::Sender<WatchBatch>,
@@ -74,6 +76,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
 
     let state = Arc::new(DaemonState {
         runtime: Mutex::new(None),
+        session: Arc::new(RwLock::new(None)),
         watchers: DashMap::new(),
         dbs: DashMap::new(),
         fs_tx,
@@ -119,6 +122,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
 pub(crate) async fn shutdown_subsystems(state: &DaemonState) {
     state.watchers.clear();
     state.dbs.clear();
+    *state.session.write().await = None;
     if let Some(runtime) = state.runtime.lock().await.take() {
         runtime.handler.abort();
         let _ = runtime.handler.await;

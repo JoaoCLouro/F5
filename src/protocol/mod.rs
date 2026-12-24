@@ -1,5 +1,6 @@
 pub mod ipc;
 pub mod sync;
+pub mod wire;
 
 use rkyv::{
     Archive, Portable, Serialize,

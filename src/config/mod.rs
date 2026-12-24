@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_CLIENT_PORT: u16 = 3000;
 pub const DEFAULT_SERVER_PORT: u16 = 8080;
+pub const DEFAULT_PROTOCOL_PORT: u16 = 8081;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -48,6 +49,8 @@ pub struct ServerConfig {
     pub ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_port: Option<u16>,
 }
 
 /// Shared configuration loaded from a single TOML file (`config.toml`).

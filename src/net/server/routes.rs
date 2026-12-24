@@ -1,26 +1,29 @@
+use crate::net::server::store::BrokerStore;
 use crate::net::server::{ClientPool, ServerState, UserPool};
-use crate::protocol::{decode_rkyv, encode_rkyv};
 use crate::protocol::sync::{ClientRegistration, NetInfo, User};
+use crate::protocol::{decode_rkyv, encode_rkyv};
 use crate::sync::hash::sha256_bytes;
 use axum::{
     Router,
     body::Bytes,
     extract::{Path, State},
-    http::StatusCode,
-    routing::{get, post},
+    http::{HeaderMap, StatusCode, header},
+    routing::{get, post, put},
 };
 use std::sync::Arc;
 
 pub fn setup_routes(pool: UserPool) -> Router {
     setup_routes_with_state(ServerState {
         users: pool,
-        clients: Arc::new(dashmap::DashMap::new()),
+        ..ServerState::default()
     })
 }
 
 pub fn setup_routes_with_state(state: ServerState) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/protocol/info", get(protocol_info))
+        .route("/blobs/{hash}", put(upload_blob).get(download_blob))
         .route("/users", post(create_user))
         .route("/clients", post(register_client))
         .route("/clients/{hash}", get(get_client))
@@ -31,6 +34,58 @@ pub fn setup_routes_with_state(state: ServerState) -> Router {
 
 pub async fn root() -> &'static str {
     "Server serving"
+}
+
+/// Returns the TCP port hosting the bidirectional protocol stream.
+pub async fn protocol_info(State(state): State<ServerState>) -> String {
+    state.protocol_port.to_string()
+}
+
+/// Extracts the token value from an `Authorization: Bearer <token>` header, if present.
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Content-addressed blob upload authenticated with the node's session token.
+pub async fn upload_blob(
+    State(broker): State<Arc<BrokerStore>>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if broker.validate_session(token).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    match broker.store_blob(&hash, &body) {
+        Ok(()) => StatusCode::CREATED,
+        Err(crate::error::SyncerError::HashError(_))
+        | Err(crate::error::SyncerError::ValidationError(_)) => StatusCode::BAD_REQUEST,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Content-addressed blob download authenticated with the node's session token.
+pub async fn download_blob(
+    State(broker): State<Arc<BrokerStore>>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Vec<u8>), StatusCode> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if broker.validate_session(token).is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    match broker.read_blob(&hash) {
+        Ok(Some(bytes)) => Ok((StatusCode::OK, bytes)),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(crate::error::SyncerError::ValidationError(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 pub async fn create_user(
