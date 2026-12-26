@@ -574,10 +574,19 @@ async fn wait_until_async(what: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
+/// Picks ports below the OS ephemeral range, so `bind(0)` sockets and outgoing
+/// connections can't take one between this check and the daemon's bind.
 fn free_local_addr() -> SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let ip = local_ip().expect("failed to resolve local IP");
-    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
-    listener.local_addr().unwrap()
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // nextest runs each test in its own process, so give each PID its own block.
+        let port = 10_000 + ((std::process::id() * 32 + n) % 20_000) as u16;
+        if let Ok(listener) = std::net::TcpListener::bind((ip, port)) {
+            return listener.local_addr().unwrap();
+        }
+    }
 }
 
 fn write_toml_file(dir: &Path, name: &str, contents: &str) -> String {
