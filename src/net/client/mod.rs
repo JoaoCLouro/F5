@@ -258,11 +258,12 @@ async fn try_attach_to_server(
         },
     };
     let Ok(payload) = encode_rkyv(&reg) else {
+        eprintln!("Failed to encode ClientRegistration for {target}");
         return;
     };
-    let _ = tokio::time::timeout(
-        Duration::from_millis(500),
-        post_rkyv_http(&target, &payload),
-    )
-    .await;
+    match tokio::time::timeout(Duration::from_secs(2), post_rkyv_http(&target, &payload)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("Failed to attach client to server {target}: {e}"),
+        Err(_) => eprintln!("Timed out attaching client to server {target}"),
+    }
 }

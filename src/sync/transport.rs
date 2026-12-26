@@ -78,6 +78,7 @@ pub async fn post_rkyv_http(target: &str, payload: &[u8]) -> Result<(), SyncerEr
         .unwrap_or("<invalid HTTP response>");
 
     if status_line.starts_with("HTTP/1.1 200")
+        || status_line.starts_with("HTTP/1.1 201")
         || status_line.starts_with("HTTP/1.1 202")
         || status_line.starts_with("HTTP/1.1 204")
     {
