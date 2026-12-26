@@ -137,11 +137,21 @@ fn init_with_type(path: &str, node_type: Option<&str>) -> ControlRequest {
     }
 }
 
+/// Writes a config with a free port, so parallel tests never share a default one.
+fn use_free_port(path: &str, section: &str) {
+    if !Path::new(path).exists() {
+        let port = free_local_addr().port();
+        std::fs::write(path, format!("[{section}]\nport = {port}\n")).unwrap();
+    }
+}
+
 fn init(path: &str) -> ControlRequest {
+    use_free_port(path, "client");
     init_with_type(path, Some("client"))
 }
 
 fn init_server(path: &str) -> ControlRequest {
+    use_free_port(path, "server");
     init_with_type(path, Some("server"))
 }
 
@@ -238,7 +248,12 @@ async fn init_resolves_type_from_config_file_and_rejects_invalid_values() {
 
     // Fallback to `role` defined inside the TOML config file when CLI node_type is None
     let server_cfg = dir.path().join("server.toml");
-    std::fs::write(&server_cfg, "role = \"server\"\n[server]\nport = 8080\n").unwrap();
+    let port = free_local_addr().port();
+    std::fs::write(
+        &server_cfg,
+        format!("role = \"server\"\n[server]\nport = {port}\n"),
+    )
+    .unwrap();
     let cfg_path_str = server_cfg.to_string_lossy().into_owned();
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path_str, None)).await);
