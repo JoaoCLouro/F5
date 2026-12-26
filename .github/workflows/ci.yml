@@ -44,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
       # Unit tests and integration tests (tests/ dir)
-      - run: cargo nextest run --locked --all-targets --profile ci
+      - run: cargo nextest run --locked --all-targets
       # nextest does not run doctests
       - run: cargo test --locked --doc
 
