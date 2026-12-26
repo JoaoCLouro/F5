@@ -275,5 +275,4 @@ async fn try_attach_to_server(
             let _ = std::fs::write(&err_log, msg);
         }
     }
-
 }
