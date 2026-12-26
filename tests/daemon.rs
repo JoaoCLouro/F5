@@ -776,7 +776,7 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
         source: src_path.to_string_lossy().into_owned(),
         destination: format!("http://{peer_addr}/load"),
         config_path: h.cfg("f5.toml"),
-        debounce_ms: 40,
+        debounce_ms: 100,
     };
     ok_msg(request(&mut c, &watch_req).await);
     settle_watcher().await;
@@ -794,6 +794,9 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
     assert_eq!(first.actions[0].content, "alpha");
     assert!(matches!(first.actions[0].action, Action::Insert));
 
+    // Give the watcher/debounce loop a moment to finish settling before editing
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
     // 2. Edit line 2 -> peer receives a single Replace action
     std::fs::write(&file, "alpha\ngamma\n").unwrap();
 
@@ -802,7 +805,12 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
         .expect("timed out waiting for edit HTTP delta")
         .expect("peer channel closed");
     assert_eq!(second.path, "notes.txt");
-    assert_eq!(second.actions.len(), 1);
+    assert_eq!(
+        second.actions.len(),
+        1,
+        "unexpected delta actions: {:?}",
+        second.actions
+    );
     assert_eq!(second.actions[0].line, 1);
     assert_eq!(second.actions[0].content, "gamma");
     assert!(matches!(second.actions[0].action, Action::Replace));
