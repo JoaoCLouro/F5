@@ -1,0 +1,35 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Lisbon"
+    commit-message:
+      prefix: "deps"
+    labels:
+      - "dependencies"
+    groups:
+      rust-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Must stay on 0.6 to match ed25519-dalek 2.x
+      - dependency-name: "rand_core"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      # Major bump changes the signing API, so upgrade this one by hand
+      - dependency-name: "ed25519-dalek"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "ci"

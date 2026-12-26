@@ -1,183 +1,244 @@
-# File Syncer
+# `f5` (File Syncer)
 
-A high-performance, multi-threaded bidirectional file synchronization engine built in Rust.
+A fast, lightweight, event-driven file synchronizer built in Rust.
 
-## Features
+`f5` ships as a **single binary** that doubles as both the CLI tool and the background daemon. You can use it to mirror two local folders on the same machine, or connect multiple devices through a central server over **TLS 1.3 (`wss://` + `https://`)** with Ed25519 cryptographic identities.
 
-* **Bidirectional Synchronization:** Accurately detects and reconciles changes originating from either the source or destination directory.
-* **State-Aware Deletions:** Tracks historical file states to distinguish between new files and deletions.
-* **Conflict Resolution:** Handles cryptographic hash collisions seamlessly with configurable strategies.
-* **Deferred Interactive Batching:** Executes automated fast-path I/O immediately while queueing interactive decisions for later.
-* **Real-time Monitoring:** Reacts instantly to filesystem events using low-level OS hooks.
-* **Configurable Debounce:** Fine-tune event batching to smooth out noisy OS file handlers.
-* **Dry-Run Support:** Preview path resolution and synchronization steps safely without touching disk.
-* **Systemd Integration:** Includes a deployment script to run the engine as a resilient background daemon.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE.txt)
 
-## Built With (Crates & Dependencies)
+---
 
-* **[`sled`](https://crates.io/crates/sled):** Embedded B-Tree database for fast, durable state storage.
-* **[`notify`](https://crates.io/crates/notify):** Cross-platform filesystem event monitoring.
-* **[`clap`](https://crates.io/crates/clap):** Command-line argument parsing and derive macros.
-* **[`tempfile`](https://crates.io/crates/tempfile):** Isolated temporary directory handling for safe testing.
-* **[`thiserror`](https://crates.io/crates/thiserror):** Convenient derive macro for error handling.
+## What It Does
 
-## Installation
+* **Real-time multi-device sync:** Devices connect outbound to a central `f5` server over TLS 1.3 WebSockets (`wss://<server>/ws`), so they work smoothly behind NAT and firewalls without opening inbound client ports.
+* **Cryptographic identity & pinning:** Each client generates its own Ed25519 keypair (`client.key`) and authenticates with a challenge-response handshake. The server pins each node's public key on first connection (TOFU).
+* **Easy, headless-safe pairing:** Link folders using a short-lived invite code (`F5-XXXX-XXXX`) or a scoped pending approval queue—no interactive daemon prompts required.
+* **Per-folder ACLs & privacy:** Give peers `read-write`, `read-only`, or `write-only` access per folder. Local directory paths never leave your machine; only `(FolderID, relative_path)` travels on the wire.
+* **Binary-safe & crash-safe updates:** File contents move as SHA-256-verified blobs, apply atomically via temp file + rename, and only update local state after the server acknowledges receipt.
+* **Offline catch-up:** When a device reconnects, it automatically replays missed operations from the server's op-log—or reconciles its full manifest if it was offline longer than the log window.
+* **Echo & conflict safety:** Applied remote edits are suppressed from bouncing back through the OS watcher. Conflicts follow your configured strategy (`newer`, `source`, `dest`, or `manual`, which saves the remote copy next to yours as a `.conflict-*` file).
+* **Local folder mirroring:** Still works locally on a single machine when you pass two filesystem paths to `f5 watch`.
 
-### Option 1: Background Daemon (Recommended for Linux)
+---
 
-Download the latest release binary and configure it to run automatically on boot via a systemd user service.
+## Building & Installing
+
+### Build from source
 
 ```bash
-curl -LO https://github.com/yourusername/file-syncer/releases/download/v1.0.0/file-syncer-1.0.0-linux-x86_64.tar.gz
-tar -xzf file-syncer-1.0.0-linux-x86_64.tar.gz
-cd file-syncer-1.0.0
-chmod +x install.sh
-./install.sh
-```
-
-### Option 2: Manual Build
-
-Build the release binary directly with Cargo:
-
-```bash
-curl -LO https://github.com/yourusername/file-syncer/archive/refs/tags/v1.0.0.tar.gz
-tar -xzf v1.0.0.tar.gz
-cd file-syncer-1.0.0
+git clone https://github.com/JoaoCLouro/file-syncer.git
+cd file-syncer
 cargo build --release
 ```
 
-The optimized production executable will be placed in `target/release/file-syncer`.
+The compiled binary will be at `target/release/f5`.
 
-## Usage
+### Installing with `install.sh` (Linux)
 
-Basic live synchronization using the daemon watcher:
-
-```bash
-./target/release/file-syncer watch /path/to/source /path/to/dest --config-path ~/.config/file-syncer/config.toml
-```
-
-Run a dry run with verbose execution logging:
+If you want `f5` installed into `~/.local/bin` with a starter config and an optional systemd user service (`f5.service`):
 
 ```bash
-./target/release/file-syncer watch /path/to/source /path/to/dest --verbose --dry-run
+chmod +x install.sh uninstall.sh scripts/*.sh
+./install.sh                  # Client setup + systemd user service
+./install.sh --role server    # Server setup with TLS cert/key paths prefilled
+./install.sh --no-systemd     # Binary + starter config only
 ```
 
-## CLI Options
+*(Pass `--skip-build` if you already ran `cargo build --release`.)*
 
-| Flag / Option | Description |
+When systemd is enabled, manage the service with `f5.service`:
+
+```bash
+systemctl --user status f5.service
+systemctl --user stop f5.service
+systemctl --user start f5.service
+journalctl --user -u f5.service -f
+```
+
+### Uninstalling with `uninstall.sh`
+
+```bash
+./uninstall.sh          # Stops daemon, removes f5.service and ~/.local/bin/f5 (keeps configs/keys)
+./uninstall.sh --purge  # Also deletes ~/.config/f5 (keys, certs, configs, local state)
+```
+
+### Convenience Launchers (`scripts/`)
+
+If you prefer not to type `--type` and `--config-path` every time, two small wrappers are included:
+
+```bash
+./scripts/run-server.sh                  # Uses ~/.config/f5/server.toml (creates starter TLS config if missing)
+./scripts/run-client.sh                  # Uses ~/.config/f5/client.toml and prints `f5 status`
+./scripts/run-client.sh ./my-client.toml # Or pass a custom config path
+```
+
+---
+
+## Quick Start: Syncing Two Machines
+
+You only need one `f5` binary on each machine (the server, your desktop, and your laptop). The daemon starts automatically the first time you run `f5 init`.
+
+### 1. Start the server (TLS 1.3 enabled)
+
+Create a `server.toml`:
+
+```toml
+role = "server"
+
+[server]
+ip = "192.168.1.10"
+port = 8080
+tls_cert_path = "server.crt"
+tls_key_path = "server.key"
+```
+
+Start it:
+
+```bash
+f5 init --config-path server.toml
+```
+
+If `server.crt` and `server.key` don't exist yet, `f5` automatically generates a self-signed TLS 1.3 certificate and an owner-only (`0600`) private key. Copy `server.crt` to your client machines so they can trust your server.
+
+*(If you omit `tls_cert_path` / `tls_key_path`, the server falls back to plaintext HTTP + a separate TCP `protocol_port` for local testing.)*
+
+### 2. Start both clients
+
+Create a `client.toml` on each machine (point `tls_ca_path` at the copied `server.crt`):
+
+```toml
+role = "client"
+conflict_strategy = "newer" # newer | manual | source | dest
+ignore_patterns = [".git", ".tmp", "target/"]
+
+[client]
+port = 3000
+tls_ca_path = "server.crt"
+
+[server]
+ip = "192.168.1.10"
+port = 8080
+```
+
+Initialize each daemon:
+
+```bash
+f5 init --config-path client.toml
+f5 status
+```
+
+You should see your `node_id` and `broker: wss://192.168.1.10:8080/ws (connected)`.
+
+### 3. Pair a folder
+
+**On your desktop**, create a single-use invite token:
+
+```bash
+f5 pair create ~/Projects --acl read-write --config-path client.toml
+```
+
+It prints a code like `F5-7492-XKQP` and a `folder_id`.
+
+**On your laptop**, redeem that code to link it to a local folder:
+
+```bash
+f5 pair join F5-7492-XKQP ~/Projects --config-path client.toml
+```
+
+*(For a read-only backup drive, pass `--acl read-only` when creating the invite.)*
+
+### 4. Start watching
+
+On **both** machines, tell the watcher to sync that folder through the broker using `folder://<folder_id>`:
+
+```bash
+f5 watch ~/Projects folder://<folder_id> --config-path client.toml
+```
+
+From here on, creating, editing, or deleting files on either machine syncs automatically in the background. When a machine goes offline and starts back up later with `f5 init`, it picks up where it left off without needing to re-pair.
+
+---
+
+## Other Useful Commands
+
+### Targeted pairing (without invite codes)
+
+When you already know a peer's `NodeID`:
+
+```bash
+# On the target machine (temporarily allow requests for 5 minutes)
+f5 discover --enable 300
+
+# On the initiating machine
+f5 pair request <target_node_id> <folder_id> --acl read-write
+
+# Back on the target machine
+f5 pair pending
+f5 pair approve <req_id> ~/Projects --config-path client.toml
+# or:
+f5 pair reject <req_id>
+```
+
+### Managing folders & daemon
+
+```bash
+f5 status                          # Show role, NodeID, connection state, and paired folders
+f5 pause <folder_id>               # Pause one folder without stopping other syncs
+f5 resume <folder_id>              # Resume and catch up on missed changes
+f5 unpair <folder_id>              # Detach locally and revoke server membership
+f5 stop ~/Projects                 # Stop watching a specific folder
+f5 stop                            # Shut down the daemon cleanly
+```
+
+### Local folder-to-folder mirroring
+
+If you just want to mirror two directories on the same machine, skip the server and pass both local paths:
+
+```bash
+f5 watch /path/to/source /path/to/dest --config-path config.toml --debounce 500
+```
+
+You can also add `--dry-run` and `--verbose` to preview `init` / `watch` without modifying state.
+
+---
+
+## Configuration & Environment Overrides
+
+You can keep shared settings in one `config.toml` and put machine-specific fields (`role`, `port`, `key_path`) in an optional sibling `config.local.toml` (or pass `--local-config <path>` / `F5_LOCAL_CONFIG`).
+
+| Env Variable | Purpose |
 |---|---|
-| `<SOURCE>` | Absolute or relative path to the monitored source directory. |
-| `<DEST>` | Path to the target destination directory. |
-| `--config-path <PATH>` | Path to the TOML configuration file. |
-| `-v, --verbose` | Enable real-time logging for path calculations and sync actions. |
-| `--dry-run` | Process events and calculate destination paths without touching disk. |
-| `--debounce <MS>` | Event debounce duration in milliseconds (default: `500`). |
-| ... | |
+| `TYPE` | Node role override (`client` or `server`). |
+| `CLIENT_PORT` | Overrides `[client].port` (default: `3000`). |
+| `SERVER_PORT` | Overrides `[server].port` (default: `8080`). |
+| `IP_ADD` | Overrides automatic local IP detection when binding. |
+| `F5_LOCAL_CONFIG` | Path to a node-local TOML override file. |
 
-## Installation Script Details (`install.sh`)
+Priority order is: CLI flags → local override TOML → shared TOML → environment variables/defaults.
 
-The included `install.sh` script automates a production-ready Linux setup:
+---
+
+## Running Tests
 
 ```bash
-#!/bin/bash
-
-# Exit on any error
-set -e
-
-echo "Building release binary..."
-cargo build --release
-
-# 1. Install the binary to your local path
-INSTALL_DIR="$HOME/.local/bin"
-mkdir -p "$INSTALL_DIR"
-cp target/release/file-syncer "$INSTALL_DIR/"
-echo "Binary installed to $INSTALL_DIR/file-syncer"
-
-# 2. Define your sync directories and config (Modify these as needed!)
-SOURCE_DIR="$HOME/sync_source"
-DEST_DIR="$HOME/sync_dest"
-CONFIG_PATH="$HOME/.config/file-syncer/config.toml"
-
-# Ensure directories exist
-mkdir -p "$SOURCE_DIR" "$DEST_DIR" "$(dirname "$CONFIG_PATH")"
-
-# 3. Create the systemd user service file
-SERVICE_DIR="$HOME/.config/systemd/user"
-SERVICE_FILE="$SERVICE_DIR/file-syncer.service"
-
-mkdir -p "$SERVICE_DIR"
-
-cat > "$SERVICE_FILE" << EOF
-[Unit]
-Description=File Synchronizer Daemon
-After=network.target
-
-[Service]
-Type=simple
-# Execute the binary from your local bin
-ExecStart=$INSTALL_DIR/file-syncer watch $SOURCE_DIR $DEST_DIR --config-path $CONFIG_PATH
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-EOF
-
-echo "Systemd service created at $SERVICE_FILE"
-
-# 4. Reload systemd and enable the service
-systemctl --user daemon-reload
-systemctl --user enable --now file-syncer.service
-
-echo "Installation complete! The daemon is now running in the background."
+cargo test
 ```
 
-### How to Use It
+The test suite includes **94 tests** covering unit logic, CLI bootstrap & locking, daemon IPC, the v2.0.0 protocol, TLS 1.3 / `wss://` transport, live bidirectional watching, and real-world multi-machine usage scenarios.
 
-1. Make the script executable:
+---
 
-   ```bash
-   chmod +x install.sh
-   ```
+## Documentation
 
-2. Run it:
+If you want to dive deeper into how everything fits together:
 
-   ```bash
-   ./install.sh
-   ```
-
-Because we copied the binary to `~/.local/bin/`, you can also now type `file-syncer` anywhere in your terminal if you ever want to run a manual command or a dry run without using the daemon. (Note: Ensure `~/.local/bin` is in your shell's `$PATH`.)
-
-### Managing Your Service
-
-Now that systemd is managing your engine, you use the standard `systemctl` commands to interact with it. Because it is a `user` service (protecting your personal files), you do not need `sudo`.
-
-* **Check the status:**
-
-  ```bash
-  systemctl --user status file-syncer
-  ```
-
-* **Stop the synchronizer:**
-
-  ```bash
-  systemctl --user stop file-syncer
-  ```
-
-* **Start it again:**
-
-  ```bash
-  systemctl --user start file-syncer
-  ```
-
-* **View your live daemon logs:**
-
-  ```bash
-  journalctl --user -u file-syncer -f
-  ```
-
-This setup guarantees your daemon will quietly spin up every time you log into your desktop environment, faithfully tracking state and resolving conflicts in the background.
+* [Architecture Overview](./docs/architecture/README.md) — Crate layering and how a file edit moves end-to-end.
+* [Daemon Lifecycle & UDS IPC](./docs/architecture/daemon-and-ipc.md) — Single-binary bootstrap, lockfile exclusivity, and all IPC commands.
+* [Sync Pipeline & State Storage](./docs/architecture/sync-pipeline-and-state.md) — Watching, echo suppression, conflict handling, and `sled` schemas.
+* [Networking, TLS, Config & Testing](./docs/architecture/networking-and-config.md) — Config precedence, Ed25519 identity, TLS 1.3 setup, HTTP/WS endpoints, and test targets.
+* [Protocol Specification (v2.0.0)](./docs/peer-matchmaking-sync-protocol-specification.md) — Detailed wire protocol spec and planned future improvements.
+* [Roadmap](./docs/RoadMap.md) — Broader long-term vision and post-v3 feature ideas.
 
 ## License
 
-MIT
+MIT — see [LICENSE.txt](./LICENSE.txt).
