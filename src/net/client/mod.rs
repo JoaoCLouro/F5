@@ -263,7 +263,15 @@ async fn try_attach_to_server(
     };
     match tokio::time::timeout(Duration::from_secs(2), post_rkyv_http(&target, &payload)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("Failed to attach client to server {target}: {e}"),
-        Err(_) => eprintln!("Timed out attaching client to server {target}"),
+        Ok(Err(e)) => {
+            let msg = format!("Failed to attach client to server {target}: {e}\n");
+            eprint!("{msg}");
+            let _ = std::fs::write("/tmp/f5_attach_err.log", msg);
+        }
+        Err(_) => {
+            let msg = format!("Timed out attaching client to server {target}\n");
+            eprint!("{msg}");
+            let _ = std::fs::write("/tmp/f5_attach_err.log", msg);
+        }
     }
 }
