@@ -52,9 +52,7 @@ pub enum ControlRequest {
         config_path: String,
     },
     /// Mode B: reject a pending pairing request.
-    PairReject {
-        req_id: String,
-    },
+    PairReject { req_id: String },
     /// Mode B: send a targeted pairing request to a discoverable peer `NodeID`.
     PairRequest {
         target_node_id: String,
@@ -63,21 +61,13 @@ pub enum ControlRequest {
         ttl_secs: u64,
     },
     /// Temporarily mark this node discoverable for targeted pairing.
-    Discover {
-        ttl_secs: u64,
-    },
+    Discover { ttl_secs: u64 },
     /// Suspend sync for a single `FolderID` without disconnecting.
-    PauseFolder {
-        folder_id: String,
-    },
+    PauseFolder { folder_id: String },
     /// Resume sync for a paused `FolderID` and request missed ops.
-    ResumeFolder {
-        folder_id: String,
-    },
+    ResumeFolder { folder_id: String },
     /// Remove a local `FolderID` binding and revoke server membership.
-    Unpair {
-        folder_id: String,
-    },
+    Unpair { folder_id: String },
     /// Inspect daemon role, watchers, `NodeID`, broker connection, and folders.
     Status,
 }

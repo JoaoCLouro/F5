@@ -65,7 +65,11 @@ fn extract_field(output: &str, key: &str) -> String {
     let prefix = format!("{key}: ");
     output
         .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(str::trim).map(str::to_string))
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .map(str::trim)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| panic!("missing '{prefix}' in output:\n{output}"))
 }
 
@@ -120,7 +124,10 @@ async fn wss_single_port_pairing_binary_sync_and_untrusted_ca_rejection() {
         state_a.path().join("plain.toml"),
     )
     .await;
-    assert!(plain_res.is_err(), "plaintext TCP must fail against TLS port");
+    assert!(
+        plain_res.is_err(),
+        "plaintext TCP must fail against TLS port"
+    );
 
     // 3. Trusted TLS 1.3 clients connect over wss://, pair, and sync binary data over https:// blobs
     let client_a = ClientSession::connect_wss(
@@ -154,13 +161,23 @@ async fn wss_single_port_pairing_binary_sync_and_untrusted_ca_rejection() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
     let payload = b"\x00TLS-1.3-binary-payload\xfe\xff";
     let rev = client_a
-        .push_mutation(&folder_id, "secure/blob.bin", None, Some(payload), 1_700_000_010)
+        .push_mutation(
+            &folder_id,
+            "secure/blob.bin",
+            None,
+            Some(payload),
+            1_700_000_010,
+        )
         .await
         .unwrap();
     assert_eq!(rev, 1);
@@ -170,11 +187,11 @@ async fn wss_single_port_pairing_binary_sync_and_untrusted_ca_rejection() {
         fs::read(&dst_file).ok().as_deref() == Some(payload.as_slice())
     })
     .await;
-    assert!(
-        client_b
-            .echo_suppressor()
-            .check_and_consume(&folder_id, "secure/blob.bin", Some(&sha256_bytes(payload)))
-    );
+    assert!(client_b.echo_suppressor().check_and_consume(
+        &folder_id,
+        "secure/blob.bin",
+        Some(&sha256_bytes(payload))
+    ));
 
     server_task.abort();
 }
@@ -227,11 +244,20 @@ fn live_daemon_watcher_syncs_paired_folders_bidirectionally_over_wss() {
     .unwrap();
 
     // Start TLS 1.3 server (auto-generates self-signed cert/key) and both WSS clients
-    run_f5(srv_rt.path(), &["init", "--config-path", srv_cfg.to_str().unwrap()]);
+    run_f5(
+        srv_rt.path(),
+        &["init", "--config-path", srv_cfg.to_str().unwrap()],
+    );
     assert!(cert_path.exists() && key_path.exists());
 
-    run_f5(cli_a_rt.path(), &["init", "--config-path", cli_a_cfg.to_str().unwrap()]);
-    run_f5(cli_b_rt.path(), &["init", "--config-path", cli_b_cfg.to_str().unwrap()]);
+    run_f5(
+        cli_a_rt.path(),
+        &["init", "--config-path", cli_a_cfg.to_str().unwrap()],
+    );
+    run_f5(
+        cli_b_rt.path(),
+        &["init", "--config-path", cli_b_cfg.to_str().unwrap()],
+    );
 
     assert!(run_f5(cli_a_rt.path(), &["status"]).contains("wss://127.0.0.1"));
     assert!(run_f5(cli_b_rt.path(), &["status"]).contains("wss://127.0.0.1"));
@@ -295,7 +321,9 @@ fn live_daemon_watcher_syncs_paired_folders_bidirectionally_over_wss() {
     let file_b = folder_b.path().join("hello.txt");
     fs::write(&file_a, "from A v1").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && fs::read_to_string(&file_b).ok().as_deref() != Some("from A v1") {
+    while Instant::now() < deadline
+        && fs::read_to_string(&file_b).ok().as_deref() != Some("from A v1")
+    {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(fs::read_to_string(&file_b).unwrap(), "from A v1");
@@ -303,7 +331,9 @@ fn live_daemon_watcher_syncs_paired_folders_bidirectionally_over_wss() {
     // 2. Edit on B -> syncs back to A (bidirectional, echo-suppressed)
     fs::write(&file_b, "from B v2").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && fs::read_to_string(&file_a).ok().as_deref() != Some("from B v2") {
+    while Instant::now() < deadline
+        && fs::read_to_string(&file_a).ok().as_deref() != Some("from B v2")
+    {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(fs::read_to_string(&file_a).unwrap(), "from B v2");

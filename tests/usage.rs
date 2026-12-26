@@ -37,7 +37,11 @@ fn extract_field(output: &str, key: &str) -> String {
     let prefix = format!("{key}: ");
     output
         .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(str::trim).map(str::to_string))
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .map(str::trim)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| panic!("missing '{prefix}' in output:\n{output}"))
 }
 
@@ -80,7 +84,16 @@ impl Node {
         )
         .unwrap();
         run_f5(rt.path(), &["init", "--config-path", cfg.to_str().unwrap()]);
-        (Self { rt, _cfg_dir: cfg_dir, cfg, dir }, port, cert)
+        (
+            Self {
+                rt,
+                _cfg_dir: cfg_dir,
+                cfg,
+                dir,
+            },
+            port,
+            cert,
+        )
     }
 
     fn new_client(server_port: u16, ca_cert: &Path, ignore_patterns: &[&str]) -> Self {
@@ -102,11 +115,19 @@ impl Node {
             ),
         )
         .unwrap();
-        Self { rt, _cfg_dir: cfg_dir, cfg, dir }
+        Self {
+            rt,
+            _cfg_dir: cfg_dir,
+            cfg,
+            dir,
+        }
     }
 
     fn init(&self) {
-        run_f5(self.rt.path(), &["init", "--config-path", self.cfg.to_str().unwrap()]);
+        run_f5(
+            self.rt.path(),
+            &["init", "--config-path", self.cfg.to_str().unwrap()],
+        );
     }
 
     fn watch(&self, folder_id: &str) {
@@ -188,11 +209,17 @@ fn two_machines_daily_project_sync_respects_ignores_and_binary_files() {
 
     // Laptop receives real files with exact binary contents, skips ignored paths
     wait_until("laptop receives project tree", || {
-        fs::read_to_string(laptop.dir.path().join("src/main.rs")).ok().as_deref()
+        fs::read_to_string(laptop.dir.path().join("src/main.rs"))
+            .ok()
+            .as_deref()
             == Some("fn main() {}\n")
-            && fs::read_to_string(laptop.dir.path().join("README.md")).ok().as_deref()
+            && fs::read_to_string(laptop.dir.path().join("README.md"))
+                .ok()
+                .as_deref()
                 == Some("# My Project\n")
-            && fs::read(laptop.dir.path().join("assets/logo.bin")).ok().as_deref()
+            && fs::read(laptop.dir.path().join("assets/logo.bin"))
+                .ok()
+                .as_deref()
                 == Some(logo.as_slice())
     });
     assert!(!laptop.dir.path().join("notes.tmp").exists());
@@ -203,7 +230,9 @@ fn two_machines_daily_project_sync_respects_ignores_and_binary_files() {
     fs::remove_file(laptop.dir.path().join("src/main.rs")).unwrap();
 
     wait_until("desktop receives laptop edit and delete", || {
-        fs::read_to_string(desktop.dir.path().join("README.md")).ok().as_deref()
+        fs::read_to_string(desktop.dir.path().join("README.md"))
+            .ok()
+            .as_deref()
             == Some("# Updated on Laptop\n")
             && !desktop.dir.path().join("src/main.rs").exists()
     });
@@ -228,7 +257,10 @@ fn laptop_goes_offline_reconnects_and_catches_up_automatically() {
     // Sync baseline document while both machines are online
     fs::write(desktop.dir.path().join("notes.md"), "day 1").unwrap();
     wait_until("baseline synced to laptop", || {
-        fs::read_to_string(laptop.dir.path().join("notes.md")).ok().as_deref() == Some("day 1")
+        fs::read_to_string(laptop.dir.path().join("notes.md"))
+            .ok()
+            .as_deref()
+            == Some("day 1")
     });
 
     // Laptop shuts down (goes offline)
@@ -242,8 +274,13 @@ fn laptop_goes_offline_reconnects_and_catches_up_automatically() {
     // Laptop comes back online with the same identity & config -> auto-resumes without re-pairing
     laptop.init();
     wait_until("laptop catches up automatically after reconnect", || {
-        fs::read_to_string(laptop.dir.path().join("notes.md")).ok().as_deref() == Some("day 2")
-            && fs::read_to_string(laptop.dir.path().join("todo.md")).ok().as_deref()
+        fs::read_to_string(laptop.dir.path().join("notes.md"))
+            .ok()
+            .as_deref()
+            == Some("day 2")
+            && fs::read_to_string(laptop.dir.path().join("todo.md"))
+                .ok()
+                .as_deref()
                 == Some("- ship v2")
     });
 
@@ -267,7 +304,9 @@ fn read_only_backup_device_and_pause_resume_rules() {
     // Normal desktop -> backup copy works
     fs::write(desktop.dir.path().join("important.txt"), "safe copy").unwrap();
     wait_until("backup receives important.txt", || {
-        fs::read_to_string(backup.dir.path().join("important.txt")).ok().as_deref()
+        fs::read_to_string(backup.dir.path().join("important.txt"))
+            .ok()
+            .as_deref()
             == Some("safe copy")
     });
 
@@ -280,7 +319,9 @@ fn read_only_backup_device_and_pause_resume_rules() {
     // Resuming catches up immediately
     run_f5(backup.rt.path(), &["resume", &folder_id]);
     wait_until("backup catches up after resume", || {
-        fs::read_to_string(backup.dir.path().join("during_pause.txt")).ok().as_deref()
+        fs::read_to_string(backup.dir.path().join("during_pause.txt"))
+            .ok()
+            .as_deref()
             == Some("held back")
     });
 

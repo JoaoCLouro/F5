@@ -112,13 +112,19 @@ async fn dispatch_request(req: ControlRequest, state: &DaemonState) -> (ControlR
             acl,
             ttl_secs,
             config_path,
-        } => (handle_pair_create(state, path, acl, ttl_secs, config_path).await, false),
+        } => (
+            handle_pair_create(state, path, acl, ttl_secs, config_path).await,
+            false,
+        ),
 
         ControlRequest::PairJoin {
             token,
             path,
             config_path,
-        } => (handle_pair_join(state, token, path, config_path).await, false),
+        } => (
+            handle_pair_join(state, token, path, config_path).await,
+            false,
+        ),
 
         ControlRequest::PairPending => (handle_pair_pending(state).await, false),
 
@@ -126,7 +132,10 @@ async fn dispatch_request(req: ControlRequest, state: &DaemonState) -> (ControlR
             req_id,
             path,
             config_path,
-        } => (handle_pair_approve(state, req_id, path, config_path).await, false),
+        } => (
+            handle_pair_approve(state, req_id, path, config_path).await,
+            false,
+        ),
 
         ControlRequest::PairReject { req_id } => (handle_pair_reject(state, req_id).await, false),
 
@@ -144,7 +153,9 @@ async fn dispatch_request(req: ControlRequest, state: &DaemonState) -> (ControlR
 
         ControlRequest::PauseFolder { folder_id } => (handle_pause(state, folder_id).await, false),
 
-        ControlRequest::ResumeFolder { folder_id } => (handle_resume(state, folder_id).await, false),
+        ControlRequest::ResumeFolder { folder_id } => {
+            (handle_resume(state, folder_id).await, false)
+        }
 
         ControlRequest::Unpair { folder_id } => (handle_unpair(state, folder_id).await, false),
 

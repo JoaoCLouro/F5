@@ -45,11 +45,11 @@ pub(crate) async fn process_watch_batch(
     .map_err(|e| SyncerError::Daemon(format!("Path expansion panicked: {e}")))?;
 
     let session = state.session.read().await.clone();
-    if let Some(session) = session {
-        if let Some(folder) = resolve_paired_folder(&session, &source_root, &batch.destination) {
-            process_paired_batch(&session, &folder, &db, &source_root, expanded_paths).await?;
-            return Ok(());
-        }
+    if let Some(session) = session
+        && let Some(folder) = resolve_paired_folder(&session, &source_root, &batch.destination)
+    {
+        process_paired_batch(&session, &folder, &db, &source_root, expanded_paths).await?;
+        return Ok(());
     }
 
     for abs_path in expanded_paths {
@@ -74,9 +74,11 @@ pub(crate) async fn process_watch_batch(
         send_to_destination(&batch.destination, &abs_path, &rel_str, &payload).await?;
 
         let db_commit = db.clone();
-        tokio::task::spawn_blocking(move || commit_snapshot(&db_commit, &rel_str, pending_snapshot))
-            .await
-            .map_err(|e| SyncerError::Daemon(format!("DB commit panicked: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            commit_snapshot(&db_commit, &rel_str, pending_snapshot)
+        })
+        .await
+        .map_err(|e| SyncerError::Daemon(format!("DB commit panicked: {e}")))??;
     }
 
     Ok(())
@@ -174,10 +176,10 @@ pub(crate) async fn process_paired_batch(
 
         // 2. No-op / touch-only fast path.
         if current_hash == base_hash {
-            if let (Some(prev), Some(hash)) = (&prev_meta, &current_hash) {
-                if prev.size != size || prev.modified_time != modified_time {
-                    persist_paired_meta(db, &rel_str, Some(hash), size, modified_time).await?;
-                }
+            if let (Some(prev), Some(hash)) = (&prev_meta, &current_hash)
+                && (prev.size != size || prev.modified_time != modified_time)
+            {
+                persist_paired_meta(db, &rel_str, Some(hash), size, modified_time).await?;
             }
             continue;
         }
@@ -259,10 +261,10 @@ fn expand_batch_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::server::ServerState;
     use crate::net::server::broker::serve_broker;
     use crate::net::server::routes::setup_routes_with_state;
     use crate::net::server::store::BrokerStore;
-    use crate::net::server::ServerState;
     use crate::protocol::sync::ConflictStrategy;
     use crate::protocol::wire::FolderAcl;
     use ed25519_dalek::SigningKey;
@@ -336,9 +338,10 @@ mod tests {
             .echo_suppressor()
             .record(&folder_id, "echo.txt", Some(echo_hash.clone()));
 
-        let pushed = process_paired_batch(&session, &folder, &db, src.path(), vec![echo_file.clone()])
-            .await
-            .unwrap();
+        let pushed =
+            process_paired_batch(&session, &folder, &db, src.path(), vec![echo_file.clone()])
+                .await
+                .unwrap();
         assert_eq!(pushed, 0);
         assert_eq!(
             load_historical_meta(&db, "echo.txt").unwrap().unwrap().hash,
@@ -361,7 +364,10 @@ mod tests {
                 .unwrap();
         assert_eq!(pushed_1, 1);
         assert_eq!(
-            load_historical_meta(&db, "local.txt").unwrap().unwrap().hash,
+            load_historical_meta(&db, "local.txt")
+                .unwrap()
+                .unwrap()
+                .hash,
             sha256_bytes(b"hello v1")
         );
 
@@ -385,7 +391,10 @@ mod tests {
         );
         // sled must still hold v1 hash since paused/RO skipped delivery
         assert_eq!(
-            load_historical_meta(&db, "local.txt").unwrap().unwrap().hash,
+            load_historical_meta(&db, "local.txt")
+                .unwrap()
+                .unwrap()
+                .hash,
             sha256_bytes(b"hello v1")
         );
 

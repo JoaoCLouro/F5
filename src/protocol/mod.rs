@@ -24,8 +24,7 @@ where
     } else {
         let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
         aligned.extend_from_slice(bytes);
-        rkyv::from_bytes::<T, RkyvError>(&aligned)
-            .map_err(|e| format!("Invalid rkyv archive: {e}"))
+        rkyv::from_bytes::<T, RkyvError>(&aligned).map_err(|e| format!("Invalid rkyv archive: {e}"))
     }
 }
 

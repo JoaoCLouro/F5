@@ -99,11 +99,7 @@ fn remove_and_record(target: &Path, relative_path: &Path, db: &Db) -> Result<(),
     store::remove_meta(db, &relative_path.to_string_lossy())
 }
 
-fn update_db_state(
-    db: &Db,
-    absolute_path: &Path,
-    relative_path: &Path,
-) -> Result<(), SyncerError> {
+fn update_db_state(db: &Db, absolute_path: &Path, relative_path: &Path) -> Result<(), SyncerError> {
     let metadata = fs::metadata(absolute_path).map_err(SyncerError::Io)?;
     let modified = metadata.modified().map_err(SyncerError::Io)?;
     let hash = compute_file_hash(absolute_path)?;
@@ -145,8 +141,14 @@ mod tests {
             generate_sync_plan(&src_map, &dst_map, &db, &ConflictStrategy::SourceWins).unwrap();
         execute_plan(plan, src.path(), dst.path(), &db).unwrap();
 
-        assert_eq!(fs::read_to_string(dst.path().join("a.txt")).unwrap(), "from src");
-        assert_eq!(fs::read_to_string(src.path().join("b.txt")).unwrap(), "from dst");
+        assert_eq!(
+            fs::read_to_string(dst.path().join("a.txt")).unwrap(),
+            "from src"
+        );
+        assert_eq!(
+            fs::read_to_string(src.path().join("b.txt")).unwrap(),
+            "from dst"
+        );
 
         // Deleting a previously-synced file in dst should delete it in src on next plan
         fs::remove_file(dst.path().join("a.txt")).unwrap();

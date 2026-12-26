@@ -110,9 +110,7 @@ pub async fn serve_client_with_session(
     };
 
     if let Some(mut rx) = state.rx.lock().unwrap().take() {
-        tokio::spawn(async move {
-            while rx.recv().await.is_some() {}
-        });
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
     }
 
     let app = build_client(state);
@@ -161,13 +159,10 @@ pub async fn serve_client_with_session(
 
                 let connected = if let Some(ca_path) = tls_ca {
                     let ca_pem = std::fs::read(ca_path).ok();
-                    if let (Some(pem), Ok(server_name)) = (
-                        ca_pem,
-                        crate::net::tls::parse_server_name(server_ip),
-                    ) {
-                        if let Ok(tls_cfg) =
-                            crate::net::tls::build_tls_client_config(Some(&pem))
-                        {
+                    if let (Some(pem), Ok(server_name)) =
+                        (ca_pem, crate::net::tls::parse_server_name(server_ip))
+                    {
+                        if let Ok(tls_cfg) = crate::net::tls::build_tls_client_config(Some(&pem)) {
                             let ws_url = format!("wss://{http_authority}/ws");
                             tokio::time::timeout(
                                 Duration::from_secs(2),

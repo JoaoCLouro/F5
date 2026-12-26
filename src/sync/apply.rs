@@ -21,12 +21,15 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Default lifetime of an entry in the client-layer echo suppression set.
 const DEFAULT_ECHO_TTL: Duration = Duration::from_secs(30);
 
+/// Echo suppression map: `(folder_id, rel_path) -> (expected_sha256, expires_at)`.
+type EchoMap = DashMap<(String, String), (Option<String>, Instant)>;
+
 /// Client-layer echo suppression set keyed by `(folder_id, rel_path)`.
 /// Tracks the content hash written by remote sync operations so the OS watcher
 /// drops self-inflicted filesystem events instead of re-uploading them.
 #[derive(Debug, Default, Clone)]
 pub struct EchoSuppressor {
-    entries: std::sync::Arc<DashMap<(String, String), (Option<String>, Instant)>>,
+    entries: std::sync::Arc<EchoMap>,
     ttl: Duration,
 }
 
@@ -57,7 +60,12 @@ impl EchoSuppressor {
 
     /// Returns `true` and consumes the matching suppression record if a watcher event
     /// matches the hash produced by a recent remote apply.
-    pub fn check_and_consume(&self, folder_id: &str, rel_path: &str, current_hash: Option<&str>) -> bool {
+    pub fn check_and_consume(
+        &self,
+        folder_id: &str,
+        rel_path: &str,
+        current_hash: Option<&str>,
+    ) -> bool {
         let key = (folder_id.to_string(), rel_path.to_string());
         let now = Instant::now();
         let should_consume = match self.entries.get(&key) {
@@ -164,12 +172,24 @@ pub fn apply_mutation(
 
     match strategy {
         ConflictStrategy::DestWins => Ok(ApplyOutcome::ConflictKeptLocal),
-        ConflictStrategy::SourceWins => {
-            apply_conflict_remote(local_root, envelope, &rel_path, &target, payload_bytes, echo)
-        }
+        ConflictStrategy::SourceWins => apply_conflict_remote(
+            local_root,
+            envelope,
+            &rel_path,
+            &target,
+            payload_bytes,
+            echo,
+        ),
         ConflictStrategy::NewerWins => {
             if envelope.modified_time >= local_mtime {
-                apply_conflict_remote(local_root, envelope, &rel_path, &target, payload_bytes, echo)
+                apply_conflict_remote(
+                    local_root,
+                    envelope,
+                    &rel_path,
+                    &target,
+                    payload_bytes,
+                    echo,
+                )
             } else {
                 Ok(ApplyOutcome::ConflictKeptLocal)
             }
@@ -356,10 +376,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, ApplyOutcome::Applied);
-        assert_eq!(
-            fs::read(dir.path().join("docs/a.txt")).unwrap(),
-            content
-        );
+        assert_eq!(fs::read(dir.path().join("docs/a.txt")).unwrap(), content);
         // Echo suppressor consumes matching event once
         assert!(echo.check_and_consume("folder-1", "docs/a.txt", Some(&hash)));
         assert!(!echo.check_and_consume("folder-1", "docs/a.txt", Some(&hash)));
@@ -403,7 +420,11 @@ mod tests {
 
         match outcome {
             ApplyOutcome::ConflictPreserved { sibling_path } => {
-                assert!(sibling_path.to_string_lossy().contains(".conflict-abcdef12-"));
+                assert!(
+                    sibling_path
+                        .to_string_lossy()
+                        .contains(".conflict-abcdef12-")
+                );
                 assert_eq!(fs::read(&target).unwrap(), b"local edit");
                 assert_eq!(
                     fs::read(dir.path().join(sibling_path)).unwrap(),

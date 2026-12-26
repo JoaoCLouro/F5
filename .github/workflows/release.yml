@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BIN_NAME: file-syncer
+  BIN_NAME: f5
 
 jobs:
   verify:
@@ -35,11 +35,11 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  ext: "",     archive: tar.gz }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "",     archive: tar.gz }
-          - { os: macos-latest,     target: aarch64-apple-darwin,      ext: "",     archive: tar.gz }
-          - { os: macos-latest,     target: x86_64-apple-darwin,       ext: "",     archive: tar.gz }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    ext: ".exe", archive: zip }
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  ext: "", archive: tar.gz }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", archive: tar.gz }
+          - { os: macos-latest,     target: aarch64-apple-darwin,      ext: "", archive: tar.gz }
+          - { os: macos-latest,     target: x86_64-apple-darwin,       ext: "", archive: tar.gz }
+          # Windows target is excluded until Unix domain socket IPC is ported to named pipes.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,6 +55,8 @@ jobs:
           name="${BIN_NAME}-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}${{ matrix.ext }}" "$name/"
+          cp install.sh uninstall.sh "$name/" 2>/dev/null || true
+          cp -r scripts "$name/" 2>/dev/null || true
           cp README.md "$name/" 2>/dev/null || true
           cp LICENSE* "$name/" 2>/dev/null || true
           if [ "${{ matrix.archive }}" = "zip" ]; then

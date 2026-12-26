@@ -34,9 +34,8 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
     let cert_pem = fs::read(cert_path).map_err(|e| {
         SyncerError::Config(format!("Failed to read TLS cert {:?}: {e}", cert_path))
     })?;
-    let key_pem = fs::read(key_path).map_err(|e| {
-        SyncerError::Config(format!("Failed to read TLS key {:?}: {e}", key_path))
-    })?;
+    let key_pem = fs::read(key_path)
+        .map_err(|e| SyncerError::Config(format!("Failed to read TLS key {:?}: {e}", key_path)))?;
     build_tls_acceptor_from_pem(&cert_pem, &key_pem)
 }
 
@@ -71,7 +70,9 @@ pub fn build_tls_acceptor_from_pem(
 
 /// Builds a TLS 1.3-only rustls `ClientConfig`, trusting either a custom CA PEM file
 /// (when `ca_cert_pem` is provided) or the bundled Mozilla `webpki-roots`.
-pub fn build_tls_client_config(ca_cert_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>, SyncerError> {
+pub fn build_tls_client_config(
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Arc<ClientConfig>, SyncerError> {
     ensure_crypto_provider();
     let mut roots = RootCertStore::empty();
     match ca_cert_pem {
@@ -108,12 +109,13 @@ pub fn build_tls_client_config(ca_cert_pem: Option<&[u8]>) -> Result<Arc<ClientC
 
 /// Loads a TLS 1.3-only `TlsConnector`, optionally trusting a custom CA PEM file on disk.
 pub fn load_tls_connector(ca_cert_path: Option<&Path>) -> Result<TlsConnector, SyncerError> {
-    let ca_pem = match ca_cert_path {
-        Some(path) => Some(fs::read(path).map_err(|e| {
-            SyncerError::Config(format!("Failed to read CA cert {:?}: {e}", path))
-        })?),
-        None => None,
-    };
+    let ca_pem =
+        match ca_cert_path {
+            Some(path) => Some(fs::read(path).map_err(|e| {
+                SyncerError::Config(format!("Failed to read CA cert {:?}: {e}", path))
+            })?),
+            None => None,
+        };
     Ok(TlsConnector::from(build_tls_client_config(
         ca_pem.as_deref(),
     )?))

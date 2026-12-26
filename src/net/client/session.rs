@@ -33,14 +33,16 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use walkdir::WalkDir;
 
 /// Bidirectional client frame transport over either length-delimited TCP or `wss://`.
 enum ClientTransport {
     Tcp(Framed<TcpStream, LengthDelimitedCodec>),
-    Ws(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    Ws(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
 }
 
 impl ClientTransport {
@@ -63,7 +65,12 @@ impl ClientTransport {
     /// Sends a WebSocket-level `Ping` when running over `wss://`, or a `WireFrame::Ping` on TCP.
     async fn send_heartbeat(&mut self) -> Result<(), SyncerError> {
         match self {
-            ClientTransport::Tcp(_) => self.send_wire(&WireFrame::Ping { timestamp: now_secs() }).await,
+            ClientTransport::Tcp(_) => {
+                self.send_wire(&WireFrame::Ping {
+                    timestamp: now_secs(),
+                })
+                .await
+            }
             ClientTransport::Ws(ws) => ws
                 .send(WsMessage::Ping(Bytes::new()))
                 .await
@@ -139,12 +146,16 @@ impl BlobTransport {
                 connector,
             } => {
                 let tcp = TcpStream::connect(authority).await.map_err(|e| {
-                    SyncerError::Communication(format!("Failed to connect for TLS blob upload: {e}"))
+                    SyncerError::Communication(format!(
+                        "Failed to connect for TLS blob upload: {e}"
+                    ))
                 })?;
                 let mut tls = connector
                     .connect(server_name.clone(), tcp)
                     .await
-                    .map_err(|e| SyncerError::Communication(format!("TLS handshake failed: {e}")))?;
+                    .map_err(|e| {
+                        SyncerError::Communication(format!("TLS handshake failed: {e}"))
+                    })?;
                 blob_put_on_stream(&mut tls, authority, hash, bearer_token, payload).await
             }
         }
@@ -172,7 +183,9 @@ impl BlobTransport {
                 let mut tls = connector
                     .connect(server_name.clone(), tcp)
                     .await
-                    .map_err(|e| SyncerError::Communication(format!("TLS handshake failed: {e}")))?;
+                    .map_err(|e| {
+                        SyncerError::Communication(format!("TLS handshake failed: {e}"))
+                    })?;
                 blob_get_on_stream(&mut tls, authority, hash, bearer_token).await
             }
         }
@@ -227,7 +240,14 @@ impl ClientSession {
         let blob = BlobTransport::Http {
             authority: server_http_authority,
         };
-        Self::finish_connect(transport, blob, server_proto_addr, signing_key, folders_path).await
+        Self::finish_connect(
+            transport,
+            blob,
+            server_proto_addr,
+            signing_key,
+            folders_path,
+        )
+        .await
     }
 
     /// Connects to the server broker over TLS 1.3 WebSocket (`wss://<server>/ws`) and transfers
@@ -251,7 +271,7 @@ impl ClientSession {
         .map_err(|e| {
             SyncerError::Communication(format!("Failed to connect WSS to {ws_url}: {e}"))
         })?;
-        let transport = ClientTransport::Ws(ws_stream);
+        let transport = ClientTransport::Ws(Box::new(ws_stream));
         let blob = BlobTransport::Https {
             authority: server_https_authority,
             server_name,
@@ -322,7 +342,11 @@ impl ClientSession {
 
     /// Returns a snapshot of all locally mapped folders (`FolderID -> local_root_path`).
     pub fn list_folders(&self) -> Vec<LocalFolderState> {
-        self.inner.folders.iter().map(|e| e.value().clone()).collect()
+        self.inner
+            .folders
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
     }
 
     /// Looks up a single locally mapped folder by its `FolderID`.
@@ -348,7 +372,15 @@ impl ClientSession {
     pub fn status_summary(&self) -> String {
         let mut lines = vec![
             format!("node_id: {}", self.inner.node_id),
-            format!("broker: {} ({})", self.inner.server_proto_addr, if self.is_connected() { "connected" } else { "disconnected" }),
+            format!(
+                "broker: {} ({})",
+                self.inner.server_proto_addr,
+                if self.is_connected() {
+                    "connected"
+                } else {
+                    "disconnected"
+                }
+            ),
             format!("folders: {}", self.inner.folders.len()),
         ];
         for f in self.list_folders() {
@@ -450,7 +482,10 @@ impl ClientSession {
 
     /// Mode B: enables scoped discoverability for `ttl_secs`.
     pub async fn set_discoverable(&self, ttl_secs: u64) -> Result<u64, SyncerError> {
-        match self.send_rpc(WireFrame::SetDiscoverable { ttl_secs }).await? {
+        match self
+            .send_rpc(WireFrame::SetDiscoverable { ttl_secs })
+            .await?
+        {
             WireFrame::DiscoverableAck { expires_at } => Ok(expires_at),
             WireFrame::Error { code, message } => {
                 Err(SyncerError::Communication(format!("{code:?}: {message}")))
@@ -668,7 +703,10 @@ impl ClientSession {
         };
 
         let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let op_id = format!("{}-{seq}", &self.inner.node_id[..8.min(self.inner.node_id.len())]);
+        let op_id = format!(
+            "{}-{seq}",
+            &self.inner.node_id[..8.min(self.inner.node_id.len())]
+        );
         let envelope = MutationEnvelope {
             folder_id: folder_id.to_string(),
             op_id,
@@ -744,17 +782,18 @@ impl ClientSession {
     /// Sends `Resume` for any known unpaused folders whose server revision is ahead of local state.
     async fn resume_known_folders(&self, active_folders: Vec<FolderSummary>) {
         for summary in active_folders {
-            if let Some(entry) = self.inner.folders.get(&summary.folder_id) {
-                if !entry.paused && summary.latest_rev > entry.last_seen_rev {
-                    let _ = self
-                        .inner
-                        .out_tx
-                        .send(WireFrame::Resume {
-                            folder_id: summary.folder_id,
-                            last_seen_rev: entry.last_seen_rev,
-                        })
-                        .await;
-                }
+            if let Some(entry) = self.inner.folders.get(&summary.folder_id)
+                && !entry.paused
+                && summary.latest_rev > entry.last_seen_rev
+            {
+                let _ = self
+                    .inner
+                    .out_tx
+                    .send(WireFrame::Resume {
+                        folder_id: summary.folder_id,
+                        last_seen_rev: entry.last_seen_rev,
+                    })
+                    .await;
             }
         }
     }
@@ -774,11 +813,7 @@ impl ClientSession {
     }
 
     /// Spawns the background task driving heartbeats, outbound writes, and incoming frame dispatch.
-    fn spawn_io_loop(
-        &self,
-        mut transport: ClientTransport,
-        mut out_rx: mpsc::Receiver<WireFrame>,
-    ) {
+    fn spawn_io_loop(&self, mut transport: ClientTransport, mut out_rx: mpsc::Receiver<WireFrame>) {
         let weak_inner = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             let mut heartbeat =
@@ -835,12 +870,12 @@ impl ClientSession {
 impl SessionInner {
     /// Advances the persisted `last_seen_rev` for `folder_id` if `rev` is newer.
     fn advance_rev(&self, folder_id: &str, rev: u64) {
-        if let Some(mut entry) = self.folders.get_mut(folder_id) {
-            if rev > entry.last_seen_rev {
-                entry.last_seen_rev = rev;
-                drop(entry);
-                let _ = persist_local_folders(&self.folders_path, &self.folders);
-            }
+        if let Some(mut entry) = self.folders.get_mut(folder_id)
+            && rev > entry.last_seen_rev
+        {
+            entry.last_seen_rev = rev;
+            drop(entry);
+            let _ = persist_local_folders(&self.folders_path, &self.folders);
         }
     }
 
@@ -985,7 +1020,13 @@ impl SessionInner {
         let echo = self.echo.clone();
         let env_clone = envelope.clone();
         let res = tokio::task::spawn_blocking(move || {
-            apply_mutation(&root, &env_clone, payload_bytes.as_deref(), &strategy, &echo)
+            apply_mutation(
+                &root,
+                &env_clone,
+                payload_bytes.as_deref(),
+                &strategy,
+                &echo,
+            )
         })
         .await;
 
@@ -993,42 +1034,39 @@ impl SessionInner {
             use crate::sync::apply::ApplyOutcome;
             if matches!(
                 outcome,
-                ApplyOutcome::Applied
-                    | ApplyOutcome::Deleted
-                    | ApplyOutcome::ConflictAppliedRemote
-            ) {
-                if let Some(dbs) = self.local_dbs.read().await.clone() {
-                    let root_db = PathBuf::from(&folder.local_root_path);
-                    let rel = envelope.rel_path.clone();
-                    let new_hash = envelope.new_hash.clone();
-                    let size = envelope.size;
-                    let modified_time = envelope.modified_time;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(db) = crate::sync::store::get_or_open_db(&dbs, &root_db) {
-                            match new_hash {
-                                Some(hash) => {
-                                    let meta = crate::protocol::sync::FileMetaData {
-                                        relative_path: rel.clone(),
-                                        size,
-                                        modified_time,
-                                        hash,
-                                    };
-                                    if let Ok(bytes) = encode_rkyv(&meta) {
-                                        let _ = crate::sync::store::save_raw_meta(
-                                            &db,
-                                            &rel,
-                                            bytes.as_ref(),
-                                        );
-                                    }
-                                }
-                                None => {
-                                    let _ = crate::sync::store::remove_meta(&db, &rel);
+                ApplyOutcome::Applied | ApplyOutcome::Deleted | ApplyOutcome::ConflictAppliedRemote
+            ) && let Some(dbs) = self.local_dbs.read().await.clone()
+            {
+                let root_db = PathBuf::from(&folder.local_root_path);
+                let rel = envelope.rel_path.clone();
+                let new_hash = envelope.new_hash.clone();
+                let size = envelope.size;
+                let modified_time = envelope.modified_time;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = crate::sync::store::get_or_open_db(&dbs, &root_db) {
+                        match new_hash {
+                            Some(hash) => {
+                                let meta = crate::protocol::sync::FileMetaData {
+                                    relative_path: rel.clone(),
+                                    size,
+                                    modified_time,
+                                    hash,
+                                };
+                                if let Ok(bytes) = encode_rkyv(&meta) {
+                                    let _ = crate::sync::store::save_raw_meta(
+                                        &db,
+                                        &rel,
+                                        bytes.as_ref(),
+                                    );
                                 }
                             }
+                            None => {
+                                let _ = crate::sync::store::remove_meta(&db, &rel);
+                            }
                         }
-                    })
-                    .await;
-                }
+                    }
+                })
+                .await;
             }
             self.advance_rev(&envelope.folder_id, envelope.rev);
             let _ = self
@@ -1305,9 +1343,8 @@ pub async fn fetch_protocol_port(authority: &str) -> Result<u16, SyncerError> {
     let mut stream = TcpStream::connect(authority).await.map_err(|e| {
         SyncerError::Communication(format!("Failed to connect to server {authority}: {e}"))
     })?;
-    let req = format!(
-        "GET /protocol/info HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /protocol/info HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp).await?;
@@ -1318,9 +1355,8 @@ pub async fn fetch_protocol_port(authority: &str) -> Result<u16, SyncerError> {
         )));
     }
     let text = String::from_utf8_lossy(body).trim().to_string();
-    text.parse::<u16>().map_err(|e| {
-        SyncerError::Communication(format!("Invalid protocol port '{text}': {e}"))
-    })
+    text.parse::<u16>()
+        .map_err(|e| SyncerError::Communication(format!("Invalid protocol port '{text}': {e}")))
 }
 
 /// Sends `PUT /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS).

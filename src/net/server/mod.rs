@@ -212,8 +212,7 @@ pub async fn build_server(
         }
     };
 
-    let broker_task =
-        proto_listener.map(|pl| tokio::spawn(broker::serve_broker(pl, broker_store)));
+    let broker_task = proto_listener.map(|pl| tokio::spawn(broker::serve_broker(pl, broker_store)));
 
     if let Some(tx) = ready {
         let _ = tx.send(());

@@ -52,7 +52,11 @@ fn extract_field(output: &str, key: &str) -> String {
     let prefix = format!("{key}: ");
     output
         .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(str::trim).map(str::to_string))
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .map(str::trim)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| panic!("missing '{prefix}' in output:\n{output}"))
 }
 
@@ -101,7 +105,10 @@ fn cli_full_protocol_lifecycle_with_server_and_two_clients() {
     .unwrap();
 
     // 1. Start server and verify server rejects client-only protocol commands
-    run_f5(srv_rt.path(), &["init", "--config-path", srv_cfg.to_str().unwrap()]);
+    run_f5(
+        srv_rt.path(),
+        &["init", "--config-path", srv_cfg.to_str().unwrap()],
+    );
     let srv_err = run_f5_expect_err(
         srv_rt.path(),
         &["pair", "create", folder_a.path().to_str().unwrap()],
@@ -112,8 +119,14 @@ fn cli_full_protocol_lifecycle_with_server_and_two_clients() {
     );
 
     // 2. Start client A & client B; check `status` shows connected
-    run_f5(cli_a_rt.path(), &["init", "--config-path", cli_a_cfg.to_str().unwrap()]);
-    run_f5(cli_b_rt.path(), &["init", "--config-path", cli_b_cfg.to_str().unwrap()]);
+    run_f5(
+        cli_a_rt.path(),
+        &["init", "--config-path", cli_a_cfg.to_str().unwrap()],
+    );
+    run_f5(
+        cli_b_rt.path(),
+        &["init", "--config-path", cli_b_cfg.to_str().unwrap()],
+    );
 
     let status_a = run_f5(cli_a_rt.path(), &["status"]);
     assert!(status_a.contains("connected"), "got: {status_a}");
@@ -155,7 +168,10 @@ fn cli_full_protocol_lifecycle_with_server_and_two_clients() {
     assert!(disc.contains("discoverable until"), "got: {disc}");
 
     let pending = run_f5(cli_b_rt.path(), &["pair", "pending"]);
-    assert!(pending.contains("No pending pairing requests"), "got: {pending}");
+    assert!(
+        pending.contains("No pending pairing requests"),
+        "got: {pending}"
+    );
 
     let paused = run_f5(cli_b_rt.path(), &["pause", &folder_id]);
     assert!(paused.contains("Paused folder"), "got: {paused}");

@@ -119,7 +119,16 @@ pub fn format_invite_token(bytes: &[u8; 8]) -> String {
 
 /// Directional per-member permission for a `(FolderID, NodeID)` pair.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub enum FolderAcl {
     ReadWrite,
@@ -408,10 +417,7 @@ mod tests {
     #[test]
     fn normalize_rel_path_accepts_safe_paths_and_rejects_traversal() {
         assert_eq!(normalize_rel_path("src/main.rs").unwrap(), "src/main.rs");
-        assert_eq!(
-            normalize_rel_path("a\\b\\./c.txt").unwrap(),
-            "a/b/c.txt"
-        );
+        assert_eq!(normalize_rel_path("a\\b\\./c.txt").unwrap(), "a/b/c.txt");
         assert!(normalize_rel_path("").is_err());
         assert!(normalize_rel_path("/etc/passwd").is_err());
         assert!(normalize_rel_path("..\\secret").is_err());

@@ -55,8 +55,9 @@ pub fn load_historical_meta(
 
 /// Serializes and saves `FileMetaData` into the default sled tree.
 pub fn save_meta(db: &sled::Db, metadata: &FileMetaData) -> Result<(), SyncerError> {
-    let serialized = encode_rkyv(metadata)
-        .map_err(|e| SyncerError::DatabaseError(format!("Failed to serialize FileMetaData: {e}")))?;
+    let serialized = encode_rkyv(metadata).map_err(|e| {
+        SyncerError::DatabaseError(format!("Failed to serialize FileMetaData: {e}"))
+    })?;
     save_raw_meta(db, &metadata.relative_path, serialized.as_ref())
 }
 

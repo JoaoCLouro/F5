@@ -118,7 +118,14 @@ async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Resu
     {
         Ok(Ok(id)) => id,
         Ok(Err((code, msg))) => {
-            let _ = send_frame(&mut conn, &WireFrame::Error { code, message: msg.clone() }).await;
+            let _ = send_frame(
+                &mut conn,
+                &WireFrame::Error {
+                    code,
+                    message: msg.clone(),
+                },
+            )
+            .await;
             return Err(msg);
         }
         Err(_) => {
@@ -201,8 +208,12 @@ async fn perform_server_handshake(
         ));
     }
 
-    let verifying_key = VerifyingKey::from_bytes(&verifying_key_bytes)
-        .map_err(|e| (ProtocolErrorCode::InvalidHandshake, format!("Invalid Ed25519 key: {e}")))?;
+    let verifying_key = VerifyingKey::from_bytes(&verifying_key_bytes).map_err(|e| {
+        (
+            ProtocolErrorCode::InvalidHandshake,
+            format!("Invalid Ed25519 key: {e}"),
+        )
+    })?;
 
     let derived_id = client_id_hex(&verifying_key);
     if derived_id != node_id {
@@ -292,21 +303,22 @@ async fn dispatch_authenticated_frame(
         WireFrame::Pong { .. } => {}
 
         // --- Mode A: Invite Token Pairing ---
-        WireFrame::CreateInvite { acl, ttl_secs } => match store.create_invite(node_id, acl, ttl_secs)
-        {
-            Ok(invite) => {
-                let _ = reply_tx
-                    .send(WireFrame::InviteCreated {
-                        token: invite.token,
-                        folder_id: invite.folder_id,
-                        expires_at: invite.expires_at,
-                    })
-                    .await;
+        WireFrame::CreateInvite { acl, ttl_secs } => {
+            match store.create_invite(node_id, acl, ttl_secs) {
+                Ok(invite) => {
+                    let _ = reply_tx
+                        .send(WireFrame::InviteCreated {
+                            token: invite.token,
+                            folder_id: invite.folder_id,
+                            expires_at: invite.expires_at,
+                        })
+                        .await;
+                }
+                Err((code, message)) => {
+                    let _ = reply_tx.send(WireFrame::Error { code, message }).await;
+                }
             }
-            Err((code, message)) => {
-                let _ = reply_tx.send(WireFrame::Error { code, message }).await;
-            }
-        },
+        }
 
         WireFrame::RedeemInvite { token } => match store.redeem_invite(node_id, &token) {
             Ok((invite, peers)) => {
@@ -442,16 +454,16 @@ async fn dispatch_authenticated_frame(
 
         // --- Data Routing & Fan-Out ---
         WireFrame::Mutate { envelope } => {
-            if let (Some(new_h), Some(payload_h)) = (&envelope.new_hash, &envelope.payload_ref) {
-                if new_h != payload_h {
-                    let _ = reply_tx
-                        .send(WireFrame::Error {
-                            code: ProtocolErrorCode::BadRequest,
-                            message: "payload_ref must match new_hash".into(),
-                        })
-                        .await;
-                    return Ok(());
-                }
+            if let (Some(new_h), Some(payload_h)) = (&envelope.new_hash, &envelope.payload_ref)
+                && new_h != payload_h
+            {
+                let _ = reply_tx
+                    .send(WireFrame::Error {
+                        code: ProtocolErrorCode::BadRequest,
+                        message: "payload_ref must match new_hash".into(),
+                    })
+                    .await;
+                return Ok(());
             }
 
             let op_id = envelope.op_id.clone();
@@ -506,9 +518,7 @@ async fn dispatch_authenticated_frame(
         WireFrame::SubmitManifest { folder_id, entries } => {
             match store.build_reconcile_plan(node_id, &folder_id, entries) {
                 Ok(plan) => {
-                    let _ = reply_tx
-                        .send(WireFrame::ReconcilePlanReady { plan })
-                        .await;
+                    let _ = reply_tx.send(WireFrame::ReconcilePlanReady { plan }).await;
                 }
                 Err((code, message)) => {
                     let _ = reply_tx.send(WireFrame::Error { code, message }).await;

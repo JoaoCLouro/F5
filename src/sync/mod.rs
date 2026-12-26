@@ -17,9 +17,7 @@ pub fn should_ignore_path(path: &Path, root: Option<&Path>, ignore_patterns: &[S
     if path.to_string_lossy().contains(STATE_DIR_NAME) {
         return true;
     }
-    let candidate = root
-        .and_then(|r| path.strip_prefix(r).ok())
-        .unwrap_or(path);
+    let candidate = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
     let candidate_str = candidate.to_string_lossy();
     ignore_patterns
         .iter()

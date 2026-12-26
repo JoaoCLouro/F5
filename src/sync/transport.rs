@@ -128,7 +128,9 @@ mod tests {
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
             let _ = stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
         });
 

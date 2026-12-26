@@ -103,12 +103,12 @@ fn ensure_daemon_is_running(sock_path: &Path) -> Result<StdUnixStream, SyncerErr
         match StdUnixStream::connect(sock_path) {
             Ok(stream) => return Ok(stream),
             Err(_) if Instant::now() < deadline => {
-                if let Some(status) = child.try_wait()? {
-                    if !status.success() {
-                        return Err(SyncerError::Daemon(format!(
-                            "Daemon exited prematurely with {status}"
-                        )));
-                    }
+                if let Some(status) = child.try_wait()?
+                    && !status.success()
+                {
+                    return Err(SyncerError::Daemon(format!(
+                        "Daemon exited prematurely with {status}"
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }

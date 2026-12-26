@@ -9,8 +9,8 @@ use crate::error::SyncerError;
 use crate::protocol::wire::{
     DEFAULT_INVITE_TTL_SECS, DEFAULT_OP_LOG_CAPACITY, DEFAULT_PENDING_TTL_SECS,
     DEFAULT_SESSION_TTL_SECS, FolderAcl, FolderSummary, MAX_BLOB_SIZE, ManifestConflict,
-    ManifestEntry, MutationEnvelope, PeerInfo, PendingPairNotice, ProtocolErrorCode,
-    ReconcilePlan, WireFrame, format_invite_token, normalize_rel_path,
+    ManifestEntry, MutationEnvelope, PeerInfo, PendingPairNotice, ProtocolErrorCode, ReconcilePlan,
+    WireFrame, format_invite_token, normalize_rel_path,
 };
 use crate::protocol::{decode_rkyv, encode_rkyv};
 use crate::sync::hash::sha256_bytes;
@@ -247,7 +247,10 @@ impl BrokerStore {
     // --- Folders & Membership ---
 
     /// Loads a `FolderRecord` by ID from the durable `folders` tree.
-    fn load_folder(&self, folder_id: &str) -> Result<Option<FolderRecord>, (ProtocolErrorCode, String)> {
+    fn load_folder(
+        &self,
+        folder_id: &str,
+    ) -> Result<Option<FolderRecord>, (ProtocolErrorCode, String)> {
         let tree = self
             .db
             .open_tree(FOLDERS_TREE)
@@ -336,9 +339,12 @@ impl BrokerStore {
         node_id: &str,
         acl: FolderAcl,
     ) -> Result<(FolderRecord, Vec<PeerInfo>), (ProtocolErrorCode, String)> {
-        let mut folder = self
-            .load_folder(folder_id)?
-            .ok_or_else(|| (ProtocolErrorCode::NotFound, format!("Unknown folder {folder_id}")))?;
+        let mut folder = self.load_folder(folder_id)?.ok_or_else(|| {
+            (
+                ProtocolErrorCode::NotFound,
+                format!("Unknown folder {folder_id}"),
+            )
+        })?;
         if let Some(existing) = folder.members.iter_mut().find(|m| m.node_id == node_id) {
             existing.acl = acl;
             existing.needs_sync = folder.latest_rev > 0;
@@ -360,9 +366,12 @@ impl BrokerStore {
         folder_id: &str,
         node_id: &str,
     ) -> Result<Vec<String>, (ProtocolErrorCode, String)> {
-        let mut folder = self
-            .load_folder(folder_id)?
-            .ok_or_else(|| (ProtocolErrorCode::NotFound, format!("Unknown folder {folder_id}")))?;
+        let mut folder = self.load_folder(folder_id)?.ok_or_else(|| {
+            (
+                ProtocolErrorCode::NotFound,
+                format!("Unknown folder {folder_id}"),
+            )
+        })?;
         let before = folder.members.len();
         folder.members.retain(|m| m.node_id != node_id);
         if folder.members.len() == before {
@@ -447,13 +456,17 @@ impl BrokerStore {
                 "Invite token not found or already redeemed".into(),
             ));
         };
-        let invite = decode_rkyv::<InviteRecord>(&raw)
-            .map_err(|e| (ProtocolErrorCode::Internal, e))?;
+        let invite =
+            decode_rkyv::<InviteRecord>(&raw).map_err(|e| (ProtocolErrorCode::Internal, e))?;
         if invite.expires_at <= now_secs() {
-            return Err((ProtocolErrorCode::Expired, "Invite token has expired".into()));
+            return Err((
+                ProtocolErrorCode::Expired,
+                "Invite token has expired".into(),
+            ));
         }
 
-        let (_, peers) = self.add_member_to_folder(&invite.folder_id, joiner_node_id, invite.acl)?;
+        let (_, peers) =
+            self.add_member_to_folder(&invite.folder_id, joiner_node_id, invite.acl)?;
         Ok((invite, peers))
     }
 
@@ -468,9 +481,12 @@ impl BrokerStore {
         acl: FolderAcl,
         ttl_secs: u64,
     ) -> Result<PendingPairRecord, (ProtocolErrorCode, String)> {
-        let folder = self
-            .load_folder(folder_id)?
-            .ok_or_else(|| (ProtocolErrorCode::NotFound, format!("Unknown folder {folder_id}")))?;
+        let folder = self.load_folder(folder_id)?.ok_or_else(|| {
+            (
+                ProtocolErrorCode::NotFound,
+                format!("Unknown folder {folder_id}"),
+            )
+        })?;
         if !folder.members.iter().any(|m| m.node_id == from_node_id) {
             return Err((
                 ProtocolErrorCode::Unauthorized,
@@ -479,7 +495,8 @@ impl BrokerStore {
         }
 
         // Scoped discovery enforcement: target must be discoverable or already share a folder.
-        if !self.is_discoverable(target_node_id) && !self.shares_folder(from_node_id, target_node_id)
+        if !self.is_discoverable(target_node_id)
+            && !self.shares_folder(from_node_id, target_node_id)
         {
             return Err((
                 ProtocolErrorCode::Unauthorized,
@@ -561,8 +578,8 @@ impl BrokerStore {
                 format!("Pending pair request {req_id} not found"),
             ));
         };
-        let rec = decode_rkyv::<PendingPairRecord>(&raw)
-            .map_err(|e| (ProtocolErrorCode::Internal, e))?;
+        let rec =
+            decode_rkyv::<PendingPairRecord>(&raw).map_err(|e| (ProtocolErrorCode::Internal, e))?;
         if rec.target_node_id != approver_node_id {
             return Err((
                 ProtocolErrorCode::Unauthorized,
@@ -599,8 +616,8 @@ impl BrokerStore {
                 format!("Pending pair request {req_id} not found"),
             ));
         };
-        let rec = decode_rkyv::<PendingPairRecord>(&raw)
-            .map_err(|e| (ProtocolErrorCode::Internal, e))?;
+        let rec =
+            decode_rkyv::<PendingPairRecord>(&raw).map_err(|e| (ProtocolErrorCode::Internal, e))?;
         if rec.target_node_id != node_id {
             return Err((
                 ProtocolErrorCode::Unauthorized,
@@ -648,13 +665,13 @@ impl BrokerStore {
         }
 
         // If a content hash references a blob, ensure blob exists on the server.
-        if let Some(ref payload_hash) = envelope.payload_ref {
-            if !self.has_blob(payload_hash) {
-                return Err((
-                    ProtocolErrorCode::BlobMissing,
-                    format!("Referenced blob {payload_hash} has not been uploaded"),
-                ));
-            }
+        if let Some(ref payload_hash) = envelope.payload_ref
+            && !self.has_blob(payload_hash)
+        {
+            return Err((
+                ProtocolErrorCode::BlobMissing,
+                format!("Referenced blob {payload_hash} has not been uploaded"),
+            ));
         }
 
         // Stamp canonical identity & monotonic revision.
@@ -737,11 +754,11 @@ impl BrokerStore {
         let Ok(Some(mut folder)) = self.load_folder(folder_id) else {
             return;
         };
-        if let Some(m) = folder.members.iter_mut().find(|m| m.node_id == node_id) {
-            if m.needs_sync != needs_sync {
-                m.needs_sync = needs_sync;
-                let _ = self.save_folder(&folder);
-            }
+        if let Some(m) = folder.members.iter_mut().find(|m| m.node_id == node_id)
+            && m.needs_sync != needs_sync
+        {
+            m.needs_sync = needs_sync;
+            let _ = self.save_folder(&folder);
         }
     }
 
@@ -753,9 +770,12 @@ impl BrokerStore {
         folder_id: &str,
         last_seen_rev: u64,
     ) -> Result<WireFrame, (ProtocolErrorCode, String)> {
-        let folder = self
-            .load_folder(folder_id)?
-            .ok_or_else(|| (ProtocolErrorCode::NotFound, format!("Unknown folder {folder_id}")))?;
+        let folder = self.load_folder(folder_id)?.ok_or_else(|| {
+            (
+                ProtocolErrorCode::NotFound,
+                format!("Unknown folder {folder_id}"),
+            )
+        })?;
         let member = folder
             .members
             .iter()
@@ -792,12 +812,12 @@ impl BrokerStore {
             .map_err(|e| (ProtocolErrorCode::Internal, e.to_string()))?;
         let mut ops = Vec::new();
         for rev in (last_seen_rev + 1)..=folder.latest_rev {
-            if let Ok(Some(raw)) = op_tree.get(op_log_key(folder_id, rev)) {
-                if let Ok(env) = decode_rkyv::<MutationEnvelope>(&raw) {
-                    // Relay-layer echo suppression
-                    if env.origin_node_id != node_id {
-                        ops.push(env);
-                    }
+            if let Ok(Some(raw)) = op_tree.get(op_log_key(folder_id, rev))
+                && let Ok(env) = decode_rkyv::<MutationEnvelope>(&raw)
+            {
+                // Relay-layer echo suppression
+                if env.origin_node_id != node_id {
+                    ops.push(env);
                 }
             }
         }
@@ -818,9 +838,12 @@ impl BrokerStore {
         folder_id: &str,
         client_entries: Vec<ManifestEntry>,
     ) -> Result<ReconcilePlan, (ProtocolErrorCode, String)> {
-        let folder = self
-            .load_folder(folder_id)?
-            .ok_or_else(|| (ProtocolErrorCode::NotFound, format!("Unknown folder {folder_id}")))?;
+        let folder = self.load_folder(folder_id)?.ok_or_else(|| {
+            (
+                ProtocolErrorCode::NotFound,
+                format!("Unknown folder {folder_id}"),
+            )
+        })?;
         let member = folder
             .members
             .iter()
@@ -905,7 +928,9 @@ impl BrokerStore {
             return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
         }
         if bytes.len() > MAX_BLOB_SIZE {
-            return Err(SyncerError::ValidationError("Blob exceeds maximum size".into()));
+            return Err(SyncerError::ValidationError(
+                "Blob exceeds maximum size".into(),
+            ));
         }
         let actual = sha256_bytes(bytes);
         if actual != expected_hash {
@@ -960,7 +985,9 @@ fn manifest_key(folder_id: &str, rel_path: &str) -> Vec<u8> {
 
 /// Checks that `s` is exactly 64 lowercase hex characters (preventing path traversal in blob lookups).
 pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Returns the current Unix timestamp in seconds.
@@ -1005,8 +1032,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = BrokerStore::open_temporary(dir.path().join("blobs")).unwrap();
 
-        let invite = store.create_invite("node-a", FolderAcl::ReadOnly, 600).unwrap();
-        let (redeemed, peers) = store.redeem_invite("node-b", &invite.token.to_lowercase()).unwrap();
+        let invite = store
+            .create_invite("node-a", FolderAcl::ReadOnly, 600)
+            .unwrap();
+        let (redeemed, peers) = store
+            .redeem_invite("node-b", &invite.token.to_lowercase())
+            .unwrap();
         assert_eq!(redeemed.folder_id, invite.folder_id);
         assert_eq!(peers.len(), 2);
 
@@ -1020,7 +1051,9 @@ mod tests {
         let mut store = BrokerStore::open_temporary(dir.path().join("blobs")).unwrap();
         store.set_op_log_capacity(2);
 
-        let invite = store.create_invite("node-a", FolderAcl::ReadWrite, 600).unwrap();
+        let invite = store
+            .create_invite("node-a", FolderAcl::ReadWrite, 600)
+            .unwrap();
         store.redeem_invite("node-b", &invite.token).unwrap();
 
         for i in 1..=4 {
@@ -1041,12 +1074,17 @@ mod tests {
 
         // rev 1 is evicted (capacity 2 -> retains rev 3..=4)
         let res = store.resume_folder("node-b", &invite.folder_id, 1).unwrap();
-        assert!(matches!(res, WireFrame::RequireManifestReconcile { latest_rev: 4, .. }));
+        assert!(matches!(
+            res,
+            WireFrame::RequireManifestReconcile { latest_rev: 4, .. }
+        ));
 
         // rev 2 is right before oldest_rev=3 -> replays rev 3 and 4
         let res2 = store.resume_folder("node-b", &invite.folder_id, 2).unwrap();
         match res2 {
-            WireFrame::MissedOps { ops, latest_rev, .. } => {
+            WireFrame::MissedOps {
+                ops, latest_rev, ..
+            } => {
                 assert_eq!(latest_rev, 4);
                 assert_eq!(ops.len(), 2);
                 assert_eq!(ops[0].rev, 3);

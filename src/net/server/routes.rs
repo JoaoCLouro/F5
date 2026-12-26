@@ -56,7 +56,9 @@ pub async fn protocol_info(State(state): State<ServerState>) -> String {
 /// Extracts the token value from an `Authorization: Bearer <token>` header, if present.
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty())
+    raw.strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Content-addressed blob upload authenticated with the node's session token.
@@ -133,8 +135,7 @@ pub async fn register_client(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<(StatusCode, String), StatusCode> {
-    let reg =
-        decode_rkyv::<ClientRegistration>(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let reg = decode_rkyv::<ClientRegistration>(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if reg.user_hash.trim().is_empty() || reg.net.ip.trim().is_empty() || reg.net.port == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }

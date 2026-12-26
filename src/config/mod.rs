@@ -368,11 +368,7 @@ pub fn resolve_client_key_path(
     let base_dir = local_config_path
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            shared_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-        });
+        .or_else(|| shared_path.parent().filter(|p| !p.as_os_str().is_empty()));
 
     if let Some(key_path) = &local_cfg.key_path {
         if key_path.is_absolute() {
@@ -518,9 +514,7 @@ mod tests {
         );
 
         // Invalid role fails validation
-        assert!(
-            resolve_node_role_with_env(&shared_path, None, Some("broker"), None).is_err()
-        );
+        assert!(resolve_node_role_with_env(&shared_path, None, Some("broker"), None).is_err());
 
         // Missing everywhere falls back to env_type or errors
         let empty_shared = dir.path().join("empty.toml");
@@ -646,8 +640,7 @@ mod tests {
         .unwrap();
 
         // Register server IP while preserving [client] and shared rules
-        register_server_config(&cfg_path, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 8081)
-            .unwrap();
+        register_server_config(&cfg_path, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 8081).unwrap();
 
         // Simulate client going offline and coming back with a new IP: hash must remain identical
         let reloaded = load_toml_config(&cfg_path).unwrap();

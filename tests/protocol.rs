@@ -2,10 +2,10 @@
 
 use ed25519_dalek::SigningKey;
 use f5::net::client::session::ClientSession;
+use f5::net::server::ServerState;
 use f5::net::server::broker::serve_broker;
 use f5::net::server::routes::setup_routes_with_state;
 use f5::net::server::store::BrokerStore;
-use f5::net::server::ServerState;
 use f5::protocol::sync::ConflictStrategy;
 use f5::protocol::wire::FolderAcl;
 use f5::sync::hash::sha256_bytes;
@@ -65,7 +65,11 @@ impl TestBroker {
         }
     }
 
-    async fn connect_client(&self, key: SigningKey, folders_file: &std::path::Path) -> ClientSession {
+    async fn connect_client(
+        &self,
+        key: SigningKey,
+        folders_file: &std::path::Path,
+    ) -> ClientSession {
         ClientSession::connect(
             self.http_addr.clone(),
             self.proto_addr.clone(),
@@ -109,8 +113,12 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
     let key_a = SigningKey::generate(&mut OsRng);
     let key_b = SigningKey::generate(&mut OsRng);
 
-    let client_a = broker.connect_client(key_a, &state_a.path().join("folders.toml")).await;
-    let client_b = broker.connect_client(key_b, &state_b.path().join("folders.toml")).await;
+    let client_a = broker
+        .connect_client(key_a, &state_a.path().join("folders.toml"))
+        .await;
+    let client_b = broker
+        .connect_client(key_b, &state_b.path().join("folders.toml"))
+        .await;
 
     // 1. Machine A creates invite token; Machine B redeems it
     let (token, folder_id, _) = client_a
@@ -125,7 +133,11 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
     assert!(token.starts_with("F5-"));
 
     let (joined_id, acl) = client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::ManualPrompt)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::ManualPrompt,
+        )
         .await
         .unwrap();
     assert_eq!(joined_id, folder_id);
@@ -133,7 +145,11 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
 
     // Token is single-use
     let reuse = client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::ManualPrompt)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::ManualPrompt,
+        )
         .await;
     assert!(reuse.is_err());
 
@@ -141,7 +157,13 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
     let payload = b"\x00\x01\x02hello binary sync\xff";
     fs::write(dir_a.path().join("sub.bin"), payload).unwrap();
     let rev = client_a
-        .push_mutation(&folder_id, "nested/sub.bin", None, Some(payload), 1_700_000_001)
+        .push_mutation(
+            &folder_id,
+            "nested/sub.bin",
+            None,
+            Some(payload),
+            1_700_000_001,
+        )
         .await
         .unwrap();
     assert_eq!(rev, 1);
@@ -154,11 +176,11 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
 
     // 3. Machine B's echo suppressor recorded (folder_id, rel_path, sha256)
     let hash = sha256_bytes(payload);
-    assert!(
-        client_b
-            .echo_suppressor()
-            .check_and_consume(&folder_id, "nested/sub.bin", Some(&hash))
-    );
+    assert!(client_b.echo_suppressor().check_and_consume(
+        &folder_id,
+        "nested/sub.bin",
+        Some(&hash)
+    ));
 
     // 4. Unauthenticated blob fetch must return HTTP 401
     let mut stream = TcpStream::connect(&broker.http_addr).await.unwrap();
@@ -170,7 +192,10 @@ async fn mode_a_invite_pairing_realtime_sync_and_echo_suppression() {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let resp = String::from_utf8_lossy(&raw);
-    assert!(resp.starts_with("HTTP/1.1 401"), "expected 401, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 401"),
+        "expected 401, got: {resp}"
+    );
 }
 
 #[tokio::test]
@@ -182,10 +207,16 @@ async fn mode_b_scoped_pending_queue_and_directional_acls() {
     let state_ro = tempfile::tempdir().unwrap();
 
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_ro = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_ro.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_ro.path().join("folders.toml"),
+        )
         .await;
 
     let (_, folder_id, _) = client_a
@@ -201,7 +232,12 @@ async fn mode_b_scoped_pending_queue_and_directional_acls() {
     // Without discoverability, targeted pair request is rejected
     assert!(
         client_a
-            .pair_request(client_ro.node_id().to_string(), folder_id.clone(), FolderAcl::ReadOnly, 300)
+            .pair_request(
+                client_ro.node_id().to_string(),
+                folder_id.clone(),
+                FolderAcl::ReadOnly,
+                300
+            )
             .await
             .is_err()
     );
@@ -209,7 +245,12 @@ async fn mode_b_scoped_pending_queue_and_directional_acls() {
     // Enable discoverability on target and retry
     client_ro.set_discoverable(300).await.unwrap();
     let (req_id, _) = client_a
-        .pair_request(client_ro.node_id().to_string(), folder_id.clone(), FolderAcl::ReadOnly, 300)
+        .pair_request(
+            client_ro.node_id().to_string(),
+            folder_id.clone(),
+            FolderAcl::ReadOnly,
+            300,
+        )
         .await
         .unwrap();
 
@@ -218,7 +259,11 @@ async fn mode_b_scoped_pending_queue_and_directional_acls() {
     assert_eq!(pending[0].req_id, req_id);
 
     let (approved_folder, acl) = client_ro
-        .approve_pair(&req_id, dir_ro.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .approve_pair(
+            &req_id,
+            dir_ro.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
     assert_eq!(approved_folder, folder_id);
@@ -254,7 +299,9 @@ async fn offline_catchup_replay_and_evicted_manifest_reconcile() {
     let key_a = SigningKey::generate(&mut OsRng);
     let key_b = SigningKey::generate(&mut OsRng);
 
-    let client_a = broker.connect_client(key_a, &state_a.path().join("folders.toml")).await;
+    let client_a = broker
+        .connect_client(key_a, &state_a.path().join("folders.toml"))
+        .await;
     let client_b = broker.connect_client(key_b.clone(), &folders_b).await;
 
     let (token, folder_id, _) = client_a
@@ -267,14 +314,20 @@ async fn offline_catchup_replay_and_evicted_manifest_reconcile() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
     // Pause B by disconnecting it (simulate offline peer)
     drop(client_b);
     wait_until("server sees peer B offline", || {
-        !broker.store.is_online(&f5::config::identity::client_id_hex(&key_b.verifying_key()))
+        !broker
+            .store
+            .is_online(&f5::config::identity::client_id_hex(&key_b.verifying_key()))
     })
     .await;
 
@@ -297,7 +350,9 @@ async fn offline_catchup_replay_and_evicted_manifest_reconcile() {
     let _client_b_reconnected = broker.connect_client(key_b, &folders_b).await;
     wait_until("reconnected peer B reconciles all 4 files", || {
         (1..=4).all(|i| {
-            fs::read_to_string(dir_b.path().join(format!("doc_{i}.txt"))).ok().as_deref()
+            fs::read_to_string(dir_b.path().join(format!("doc_{i}.txt")))
+                .ok()
+                .as_deref()
                 == Some(format!("content-{i}").as_str())
         })
     })
@@ -313,10 +368,16 @@ async fn pause_resume_and_unpair_lifecycle() {
     let state_b = tempfile::tempdir().unwrap();
 
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_b = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_b.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_b.path().join("folders.toml"),
+        )
         .await;
 
     let (token, folder_id, _) = client_a
@@ -329,7 +390,11 @@ async fn pause_resume_and_unpair_lifecycle() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
@@ -361,10 +426,10 @@ async fn pause_resume_and_unpair_lifecycle() {
 
 #[tokio::test]
 async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames() {
+    use bytes::Bytes;
     use f5::config::identity::client_id_hex;
     use f5::protocol::wire::{PROTOCOL_VERSION, ProtocolErrorCode, WireFrame, wire_codec};
     use f5::protocol::{decode_rkyv, encode_rkyv};
-    use bytes::Bytes;
     use futures::{SinkExt, StreamExt};
     use tokio_util::codec::Framed;
 
@@ -454,7 +519,10 @@ async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames
     // 5. Conflicting pre-pinned key in durable store -> KeyMismatch
     use ed25519_dalek::Signer;
     use f5::protocol::wire::auth_signing_message;
-    broker.store.pin_or_verify_node(&node_id, &[9u8; 32]).unwrap();
+    broker
+        .store
+        .pin_or_verify_node(&node_id, &[9u8; 32])
+        .unwrap();
     let mut c5 = open(&broker.proto_addr).await;
     send_w(
         &mut c5,
@@ -494,13 +562,22 @@ async fn mode_b_reject_unauthorized_and_shared_folder_discovery() {
     let state_c = tempfile::tempdir().unwrap();
 
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_b = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_b.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_b.path().join("folders.toml"),
+        )
         .await;
     let client_c = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_c.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_c.path().join("folders.toml"),
+        )
         .await;
 
     // Create folder 1 and invite B
@@ -514,7 +591,11 @@ async fn mode_b_reject_unauthorized_and_shared_folder_discovery() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&tok1, dir_b.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &tok1,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
@@ -529,14 +610,23 @@ async fn mode_b_reject_unauthorized_and_shared_folder_discovery() {
         .await
         .unwrap();
     let (req_id, _) = client_a
-        .pair_request(client_b.node_id().to_string(), f2.clone(), FolderAcl::ReadWrite, 300)
+        .pair_request(
+            client_b.node_id().to_string(),
+            f2.clone(),
+            FolderAcl::ReadWrite,
+            300,
+        )
         .await
         .unwrap();
 
     // Unrelated node C must NOT be allowed to approve or reject B's request
     assert!(
         client_c
-            .approve_pair(&req_id, state_c.path().to_path_buf(), ConflictStrategy::NewerWins)
+            .approve_pair(
+                &req_id,
+                state_c.path().to_path_buf(),
+                ConflictStrategy::NewerWins
+            )
             .await
             .is_err()
     );
@@ -549,7 +639,12 @@ async fn mode_b_reject_unauthorized_and_shared_folder_discovery() {
     // Verify unrelated C still cannot request A on f1 without discoverability
     assert!(
         client_c
-            .pair_request(client_a.node_id().to_string(), f1, FolderAcl::ReadWrite, 300)
+            .pair_request(
+                client_a.node_id().to_string(),
+                f1,
+                FolderAcl::ReadWrite,
+                300
+            )
             .await
             .is_err()
     );
@@ -564,10 +659,16 @@ async fn write_only_acl_allows_push_but_suppresses_downloads() {
     let state_wo = tempfile::tempdir().unwrap();
 
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_wo = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_wo.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_wo.path().join("folders.toml"),
+        )
         .await;
 
     let (token, folder_id, _) = client_a
@@ -580,7 +681,11 @@ async fn write_only_acl_allows_push_but_suppresses_downloads() {
         .await
         .unwrap();
     let (_, acl) = client_wo
-        .redeem_invite(&token, dir_wo.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &token,
+            dir_wo.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
     assert_eq!(acl, FolderAcl::WriteOnly);
@@ -591,7 +696,8 @@ async fn write_only_acl_allows_push_but_suppresses_downloads() {
         .await
         .unwrap();
     wait_until("peer A receives WriteOnly upload", || {
-        fs::read(dir_a.path().join("from_wo.txt")).ok().as_deref() == Some(b"upload only".as_slice())
+        fs::read(dir_a.path().join("from_wo.txt")).ok().as_deref()
+            == Some(b"upload only".as_slice())
     })
     .await;
 
@@ -618,10 +724,16 @@ async fn fast_oplog_replay_with_updates_and_deletions_across_three_peers() {
 
     let key_c = SigningKey::generate(&mut OsRng);
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_b = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_b.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_b.path().join("folders.toml"),
+        )
         .await;
     let client_c = broker.connect_client(key_c.clone(), &folders_c).await;
 
@@ -636,17 +748,30 @@ async fn fast_oplog_replay_with_updates_and_deletions_across_three_peers() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&tok_b, dir_b.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .redeem_invite(
+            &tok_b,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
     client_c.set_discoverable(300).await.unwrap();
     let (req_c, _) = client_a
-        .pair_request(client_c.node_id().to_string(), folder_id.clone(), FolderAcl::ReadWrite, 300)
+        .pair_request(
+            client_c.node_id().to_string(),
+            folder_id.clone(),
+            FolderAcl::ReadWrite,
+            300,
+        )
         .await
         .unwrap();
     client_c
-        .approve_pair(&req_c, dir_c.path().to_path_buf(), ConflictStrategy::NewerWins)
+        .approve_pair(
+            &req_c,
+            dir_c.path().to_path_buf(),
+            ConflictStrategy::NewerWins,
+        )
         .await
         .unwrap();
 
@@ -674,7 +799,9 @@ async fn fast_oplog_replay_with_updates_and_deletions_across_three_peers() {
     // Disconnect C while A and B stay online and keep syncing normally
     drop(client_c);
     wait_until("server marks peer C offline", || {
-        !broker.store.is_online(&f5::config::identity::client_id_hex(&key_c.verifying_key()))
+        !broker
+            .store
+            .is_online(&f5::config::identity::client_id_hex(&key_c.verifying_key()))
     })
     .await;
 
@@ -696,11 +823,11 @@ async fn fast_oplog_replay_with_updates_and_deletions_across_three_peers() {
     .await;
 
     // Origin peer A must NOT have received a ForwardMutate echo
-    assert!(
-        !client_a
-            .echo_suppressor()
-            .check_and_consume(&folder_id, "shared.txt", Some(&sha256_bytes(v2)))
-    );
+    assert!(!client_a.echo_suppressor().check_and_consume(
+        &folder_id,
+        "shared.txt",
+        Some(&sha256_bytes(v2))
+    ));
 
     // Reconnect C -> fast op-log replay brings C up to date (update + delete)
     let _client_c2 = broker.connect_client(key_c, &folders_c).await;
@@ -720,10 +847,16 @@ async fn conflict_preserves_sibling_file_and_rejects_traversal_paths() {
     let state_b = tempfile::tempdir().unwrap();
 
     let client_a = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_a.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
         .await;
     let client_b = broker
-        .connect_client(SigningKey::generate(&mut OsRng), &state_b.path().join("folders.toml"))
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_b.path().join("folders.toml"),
+        )
         .await;
 
     let (token, folder_id, _) = client_a
@@ -736,7 +869,11 @@ async fn conflict_preserves_sibling_file_and_rejects_traversal_paths() {
         .await
         .unwrap();
     client_b
-        .redeem_invite(&token, dir_b.path().to_path_buf(), ConflictStrategy::ManualPrompt)
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::ManualPrompt,
+        )
         .await
         .unwrap();
 
@@ -768,7 +905,10 @@ async fn conflict_preserves_sibling_file_and_rejects_traversal_paths() {
     })
     .await;
     // Original local content on B must remain untouched
-    assert_eq!(fs::read(dir_b.path().join("note.txt")).unwrap(), b"local B edit");
+    assert_eq!(
+        fs::read(dir_b.path().join("note.txt")).unwrap(),
+        b"local B edit"
+    );
 
     // Path traversal attempts must be rejected
     assert!(
@@ -796,7 +936,13 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
     let broker = TestBroker::start(None).await;
     let (token, _) = broker.store.create_session("node-test");
 
-    async fn raw_http(addr: &str, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> u16 {
+    async fn raw_http(
+        addr: &str,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: &[u8],
+    ) -> u16 {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let auth_hdr = auth
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -811,8 +957,16 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
         }
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).await.unwrap();
-        let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
-        line.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap()
+        let line = String::from_utf8_lossy(&raw)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
     }
 
     let payload = b"blob check payload";
@@ -820,23 +974,122 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
     let missing_hash = "0".repeat(64);
 
     // /protocol/info returns the live broker port
-    let proto_port: u16 = broker.proto_addr.rsplit(':').next().unwrap().parse().unwrap();
-    assert_eq!(raw_http(&broker.http_addr, "GET", "/protocol/info", None, &[]).await, 200);
+    let proto_port: u16 = broker
+        .proto_addr
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        raw_http(&broker.http_addr, "GET", "/protocol/info", None, &[]).await,
+        200
+    );
     assert!(proto_port > 0);
 
     // Unauthenticated & bad token uploads rejected with 401
-    assert_eq!(raw_http(&broker.http_addr, "PUT", &format!("/blobs/{hash}"), None, payload).await, 401);
-    assert_eq!(raw_http(&broker.http_addr, "PUT", &format!("/blobs/{hash}"), Some("bad-tok"), payload).await, 401);
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}"),
+            None,
+            payload
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}"),
+            Some("bad-tok"),
+            payload
+        )
+        .await,
+        401
+    );
 
     // Invalid hash format & hash mismatch rejected with 400
-    assert_eq!(raw_http(&broker.http_addr, "PUT", "/blobs/not-a-hash", Some(&token), payload).await, 400);
-    assert_eq!(raw_http(&broker.http_addr, "PUT", &format!("/blobs/{missing_hash}"), Some(&token), payload).await, 400);
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            "/blobs/not-a-hash",
+            Some(&token),
+            payload
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{missing_hash}"),
+            Some(&token),
+            payload
+        )
+        .await,
+        400
+    );
 
     // Valid upload succeeds (201), missing GET returns 404, invalid single-segment hash returns 400,
     // multi-segment traversal does not match route (404), valid GET returns 200
-    assert_eq!(raw_http(&broker.http_addr, "PUT", &format!("/blobs/{hash}"), Some(&token), payload).await, 201);
-    assert_eq!(raw_http(&broker.http_addr, "GET", &format!("/blobs/{missing_hash}"), Some(&token), &[]).await, 404);
-    assert_eq!(raw_http(&broker.http_addr, "GET", "/blobs/not-a-hash", Some(&token), &[]).await, 400);
-    assert_eq!(raw_http(&broker.http_addr, "GET", "/blobs/../../secret", Some(&token), &[]).await, 404);
-    assert_eq!(raw_http(&broker.http_addr, "GET", &format!("/blobs/{hash}"), Some(&token), &[]).await, 200);
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}"),
+            Some(&token),
+            payload
+        )
+        .await,
+        201
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "GET",
+            &format!("/blobs/{missing_hash}"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        404
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "GET",
+            "/blobs/not-a-hash",
+            Some(&token),
+            &[]
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "GET",
+            "/blobs/../../secret",
+            Some(&token),
+            &[]
+        )
+        .await,
+        404
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "GET",
+            &format!("/blobs/{hash}"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        200
+    );
 }

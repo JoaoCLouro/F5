@@ -282,10 +282,10 @@ fn normalize_location(raw: &str) -> String {
     if let Ok(canon) = path.canonicalize() {
         return canon.to_string_lossy().into_owned();
     }
-    if path.is_relative() {
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd.join(path).to_string_lossy().into_owned();
-        }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path).to_string_lossy().into_owned();
     }
     raw.to_string()
 }

@@ -50,10 +50,11 @@ pub fn build_file_delta(
         .unwrap_or(0);
 
     // Fast-path: size and mtime match `FileMetaData` in `sled`
-    if let Some(ref prev) = prev_meta {
-        if prev.size == size && prev.modified_time == modified_time {
-            return Ok(None);
-        }
+    if let Some(ref prev) = prev_meta
+        && prev.size == size
+        && prev.modified_time == modified_time
+    {
+        return Ok(None);
     }
 
     let content_bytes = std::fs::read(abs_path)
@@ -71,11 +72,11 @@ pub fn build_file_delta(
         .to_vec();
 
     // Content-unchanged path (e.g., `touch` changed mtime only): refresh metadata
-    if let Some(ref prev) = prev_meta {
-        if prev.hash == hash {
-            save_raw_meta(db, rel_path, &meta_bytes)?;
-            return Ok(None);
-        }
+    if let Some(ref prev) = prev_meta
+        && prev.hash == hash
+    {
+        save_raw_meta(db, rel_path, &meta_bytes)?;
+        return Ok(None);
     }
 
     let old_text = load_snapshot_text(db, rel_path)?;

@@ -15,8 +15,10 @@ use f5::{
     protocol::sync::{Action, Changes, NetInfo, RequestAction, User},
 };
 use futures::{SinkExt, StreamExt};
+use local_ip_address::local_ip;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -25,12 +27,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use local_ip_address::local_ip;
-use std::net::SocketAddr;
-use tokio::net::TcpStream;
-
 
 type Client = Framed<UnixStream, LengthDelimitedCodec>;
 
@@ -215,13 +214,8 @@ async fn init_resolves_type_from_config_file_and_rejects_invalid_values() {
 
     // Missing TYPE in both CLI request and config file returns an error
     if std::env::var("TYPE").is_err() {
-        let missing_err = err_msg(
-            request(
-                &mut c,
-                &init_with_type(&empty_cfg.to_string_lossy(), None),
-            )
-            .await,
-        );
+        let missing_err =
+            err_msg(request(&mut c, &init_with_type(&empty_cfg.to_string_lossy(), None)).await);
         assert!(missing_err.contains("Missing TYPE"), "got: {missing_err}");
     }
 
@@ -453,7 +447,11 @@ async fn stale_socket_file_is_replaced() {
 
     let stream = UnixStream::connect(&sock).await.unwrap();
     let mut c = Framed::new(stream, daemon::codec());
-    let rec_cfg = dir.path().join("recovered.toml").to_string_lossy().into_owned();
+    let rec_cfg = dir
+        .path()
+        .join("recovered.toml")
+        .to_string_lossy()
+        .into_owned();
     ok_msg(request(&mut c, &init(&rec_cfg)).await);
     request(&mut c, &stop_all()).await;
     assert!(handle.join().unwrap());
@@ -602,7 +600,6 @@ async fn send_http_request(
 
     (status_code, raw[header_end + 4..].to_vec())
 }
-
 
 #[tokio::test]
 async fn duplicate_watch_returns_error() {
@@ -795,7 +792,10 @@ async fn client_init_starts_http_listener_and_accepts_load_requests() {
     let cfg_path = write_toml_file(
         cfg_dir.path(),
         "client.toml",
-        &format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
+        &format!(
+            "role = \"client\"\n[client]\nport = {}\n",
+            client_addr.port()
+        ),
     );
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
@@ -833,7 +833,10 @@ async fn server_init_starts_http_listener_and_registers_user_pairs() {
     let cfg_path = write_toml_file(
         cfg_dir.path(),
         "server.toml",
-        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
+        &format!(
+            "role = \"server\"\n[server]\nport = {}\n",
+            server_addr.port()
+        ),
     );
 
     let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
@@ -865,7 +868,10 @@ async fn server_init_starts_http_listener_and_registers_user_pairs() {
     let payload = rkyv::to_bytes::<RkyvError>(&pair).unwrap();
     let (create_status, body) = send_http_request(server_addr, "POST", "/users", &payload).await;
     assert_eq!(create_status, 201);
-    assert!(!body.is_empty(), "expected non-empty session hash from /users");
+    assert!(
+        !body.is_empty(),
+        "expected non-empty session hash from /users"
+    );
 
     // Verify `watch` is blocked while initialized as a server
     let src = tempfile::tempdir().unwrap();
@@ -891,7 +897,10 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
     let client_cfg = write_toml_file(
         cfg_dir.path(),
         "client.toml",
-        &format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
+        &format!(
+            "role = \"client\"\n[client]\nport = {}\n",
+            client_addr.port()
+        ),
     );
 
     // 1. Start in client mode with an active directory watch
@@ -913,7 +922,10 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
     let server_cfg = write_toml_file(
         cfg_dir.path(),
         "server.toml",
-        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
+        &format!(
+            "role = \"server\"\n[server]\nport = {}\n",
+            server_addr.port()
+        ),
     );
     let msg = ok_msg(request(&mut c, &init_with_type(&server_cfg, Some("server"))).await);
     assert_eq!(msg, format!("Initialized server with {server_cfg}"));
@@ -1127,16 +1139,25 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
     assert_eq!(net_1.ip, "127.0.0.1");
     assert_eq!(net_1.port, client_port);
 
-    // 3. Stop client, switch its IP to 127.0.0.2, and re-init -> same user_hash re-attaches on server
+    // 3. Stop client, switch its endpoint (127.0.0.2 on Linux; new port on macOS where only
+    //    127.0.0.1 is bound to loopback by default), and re-init -> same user_hash re-attaches
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
         .arg("stop")
         .assert()
         .success();
 
+    let (reconnect_ip, reconnect_port) = if cfg!(target_os = "linux") {
+        ("127.0.0.2", client_port)
+    } else {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        ("127.0.0.1", l.local_addr().unwrap().port())
+    };
+
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
-        .env("IP_ADD", "127.0.0.2")
+        .env("IP_ADD", reconnect_ip)
+        .env("CLIENT_PORT", reconnect_port.to_string())
         .args([
             "init",
             "--config-path",
@@ -1148,7 +1169,7 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
         .success();
 
     let after_client_2 = f5::config::load_toml_config(&shared_cfg_path).unwrap();
-    assert_eq!(after_client_2.client.ip.as_deref(), Some("127.0.0.2"));
+    assert_eq!(after_client_2.client.ip.as_deref(), Some(reconnect_ip));
     assert_eq!(
         after_client_2.client.user_hash.as_deref(),
         Some(user_hash.as_str())
@@ -1163,8 +1184,8 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
         send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
     assert_eq!(status2, 200);
     let net_2 = f5::protocol::decode_rkyv::<NetInfo>(&body2).unwrap();
-    assert_eq!(net_2.ip, "127.0.0.2");
-    assert_eq!(net_2.port, client_port);
+    assert_eq!(net_2.ip, reconnect_ip);
+    assert_eq!(net_2.port, reconnect_port);
 
     // Clean up both daemons
     assert_cmd::cargo::cargo_bin_cmd!("f5")
