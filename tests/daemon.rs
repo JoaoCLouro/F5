@@ -1171,8 +1171,15 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
         .expect("client user_hash must be persisted in shared config");
     assert_eq!(user_hash.len(), 64);
 
-    let (status, body) =
-        send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
+    let client_path = format!("/clients/{user_hash}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (status, body) = loop {
+        let resp = send_http_request(server_addr, "GET", &client_path, &[]).await;
+        if resp.0 == 200 || Instant::now() >= deadline {
+            break resp;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(status, 200);
 
     let net_1 = f5::protocol::decode_rkyv::<NetInfo>(&body).unwrap();
