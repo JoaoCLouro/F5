@@ -1,55 +1,87 @@
-# Networking, Configuration & Testing
+# Networking, TLS, Configuration & Testing
+
+This doc covers how machines find and trust each other, how configuration files are structured, what the server and client expose over the network, and how to run the test suite.
 
 ## 1. Configuration Model ([src/config/](../../src/config/mod.rs))
 
-`f5` uses a single shared TOML configuration file (`config.toml`) across `init`, `watch`, `client`, and `server`, with an optional node-local TOML override (`--local-config`, `F5_LOCAL_CONFIG`, or sibling `<stem>.local.toml`) and runtime environment variable overrides (`TYPE`, `CLIENT_PORT`, `SERVER_PORT`, `IP_ADD`) for fields that should not be shared across nodes:
+`f5` uses a shared TOML file (`config.toml`) plus an optional node-local override (`--local-config`, `F5_LOCAL_CONFIG`, or sibling `<stem>.local.toml`), with env vars (`TYPE`, `CLIENT_PORT`, `SERVER_PORT`, `IP_ADD`) overriding fields that differ per machine.
 
-- **Shared TOML config (`TomlConfig` / `SharedConfig`):**
-  - Sync rules: `conflict_strategy` (`newer` | `manual` | `source` | `dest`) and `ignore_patterns`.
-  - `[client]` table: `ip`, `port` (default `3000`), and `user_hash` (persistent 64-char hex client identity hash).
-  - `[server]` table: `ip`, `port` (default `8080`).
-  - Optional top-level `role` (`client` | `server`, aliased as `type`) for single-node setups.
-- **Per-service local override (`LocalConfig`):**
-  - Only holds node-local settings (`role` / `type`, optional local `port` override, and private `key_path`) so shared sync rules and peer endpoints are not duplicated.
-- **Role, Port, IP & Identity Registration on `init`:**
-  - `resolve_node_role()` resolves role in priority order: CLI `--type` / `TYPE` -> local override TOML -> shared TOML `role` -> daemon `TYPE` env var.
-  - `resolve_port()` resolves ports in priority order: `CLIENT_PORT`/`SERVER_PORT` env var -> local override `port` -> `[client].port`/`[server].port` -> default (`3000`/`8080`).
-  - `resolve_bind_ip()` resolves the bind IP in priority order: `IP_ADD` env var -> `local_ip_address::local_ip()` -> configured `[client].ip`/`[server].ip` fallback.
-  - On `server` init, `register_server_config()` persists `[server].ip` and `[server].port` into the shared TOML file atomically.
-  - On `client` init, `resolve_or_create_client_user_hash()` preserves any existing `[client].user_hash` or derives a deterministic SHA-256 `client_id_hex` from the node's local Ed25519 `SigningKey` (`client.key`, mode `0o600`), `register_client_config()` persists `[client].ip`, `[client].port`, and `[client].user_hash` into the shared TOML file, and if `[server].ip` is present, the client best-effort registers/re-attaches via `POST /clients` so an IP switch reconnects to prior server state.
-- **Watch ignore rules:** `ControlRequest::Watch` calls `config::load_watch_ignore_patterns(&config_path)` directly on the shared TOML file (returning an empty list when the file is missing).
+### Shared TOML (`TomlConfig`)
 
-### Node Identity ([src/config/identity.rs](../../src/config/identity.rs))
+- **Sync rules:** `conflict_strategy` (`newer` | `manual` | `source` | `dest`) and `ignore_patterns` (e.g. `[".git", ".tmp", "build/"]`).
+- **`[client]` table:** `ip`, `port` (default `3000`), `user_hash` (64-char hex node ID), and optional `tls_ca_path` (custom CA PEM to trust when connecting over `wss://`).
+- **`[server]` table:** `ip`, `port` (default `8080`), optional `protocol_port` (only used in plaintext fallback mode), and optional `tls_cert_path` / `tls_key_path` (enables single-port TLS 1.3 `wss://` + `https://`).
+- **Optional top-level `role`** (`client` | `server`, aliased as `type`) for single-node setups.
 
-`load_or_create_key()` manages an Ed25519 `SigningKey` (created with mode `0o600` on Unix via `create_new(true)`), and `client_id()` derives a domain-separated SHA-256 (`"f5-client-id-v1"`) identifier from the `VerifyingKey`. These helpers are ready for authenticated client-server registration once peer auth is wired into `net`.
+### Node-Local Override (`LocalConfig`)
 
-## 2. HTTP Nodes ([src/net/](../../src/net/mod.rs))
+Holds only machine-specific fields (`role` / `type`, optional `port`, and private `key_path`) so you can share one `config.toml` across devices without duplicating ignore rules or server info.
 
-Both HTTP nodes bind to `local_ip_address::local_ip()` on their configured port and handle bind/IP errors without panicking.
+### Priority Order & Auto-Registration
 
-### Client Node ([src/net/client/](../../src/net/client/mod.rs))
+- **Role:** `--type` / `TYPE` → local override TOML → shared TOML `role` → process `TYPE` env var.
+- **Port:** `CLIENT_PORT` / `SERVER_PORT` → local override `port` → shared TOML `port` → default (`3000` / `8080`).
+- **Bind IP:** `IP_ADD` → `local_ip_address::local_ip()` → previously saved IP in shared TOML.
+- On `init`, the server writes `[server].ip` and `[server].port` atomically to the shared TOML. The client persists `[client].ip`, `[client].port`, and its deterministic `[client].user_hash`, best-effort registers via `POST /clients`, and connects its persistent broker session if `[server].ip` is configured.
 
-- **`POST /load`**: Decodes an `rkyv`-serialized `RequestAction` and pushes it onto `AppState.requests` (`202 Accepted` or `400 Bad Request`).
-- **`POST /send`**: Pops from `AppState.requests` and forwards onto the `tokio::sync::mpsc::Sender<RequestAction>` channel (`200 OK`, `204 No Content` if empty, `500 Internal Server Error` if the receiver is closed).
-- `serve_client` spawns a background task to drain `AppState.rx` so the bounded channel (capacity `32`) does not block callers while local application of incoming deltas is still being built out.
+## 2. Node Identity ([identity.rs](../../src/config/identity.rs))
 
-### Server Node ([src/net/server/](../../src/net/server/mod.rs))
+Every client machine owns a private Ed25519 signing key (`client.key`, created with `0o600` permissions on Unix via `create_new(true)`). Its `NodeID` is the lowercase hex SHA-256 of `b"f5-client-id-v1" || verifying_key`.
 
-- **`GET /`**: Health check returning `"Server serving"`.
-- **`POST /users`**: Decodes an `rkyv`-serialized `(User, User)` pair, hashes the raw payload bytes with SHA-256 as the session key, and inserts into `UserPool` (`201 Created` for new, `200 OK` if already present, `400 Bad Request` on invalid `rkyv`).
-- **`POST /clients`**: Decodes an `rkyv`-serialized `ClientRegistration` (`user_hash`, `NetInfo`) and inserts or updates `ClientPool` (`201 Created` for new, `200 OK` when updating an existing `user_hash`, also updating any matching `NetInfo` entries in `UserPool`).
-- **`GET /clients/{hash}`**: Returns the `rkyv`-encoded `NetInfo` registered for `hash` (`200 OK` or `404 Not Found`).
-- **`POST /quit/{hash}`**: Removes a registered pair (`200 OK` or `404 Not Found`).
-- **`POST /send`**: Placeholder endpoint currently returning `501 Not Implemented`.
+- That same `NodeID` is persisted in `[client].user_hash` and pinned on the server the first time the client connects (TOFU). If another connection ever claims your `NodeID` with a different public key, the broker rejects it with `KeyMismatch`.
+- On every new connection, the client signs a single-use random `nonce || server_timestamp || node_id` challenge from the server before any pairing or sync frame is accepted.
 
-## 3. Running Tests
+## 3. TLS 1.3 & Transport ([tls.rs](../../src/net/tls.rs))
 
-The test suite has three layers:
+All TLS acceptors and client connectors are built strictly for **TLS 1.3** using `rustls` with the `ring` crypto provider:
 
-| Target | Scope | Command |
-|---|---|---|
-| Library unit tests (24 tests) | `protocol`, `config`, `cli`, `sync`, `net` routers (`tower::ServiceExt`) | `cargo test --lib` |
-| CLI binary black-box tests (8 tests) | Spawning `f5`, `$XDG_RUNTIME_DIR`, fallback `f5-<uid>` dir permissions, `SIGTERM` | `cargo test --test cli_bin` |
-| Daemon integration tests (26 tests) | UDS framing, lock races, local/HTTP watching, `init` client/server listeners | `cargo test --test daemon` |
+- **When `[server].tls_cert_path` and `[server].tls_key_path` are set (recommended):**
+  - If either file is missing, `ensure_server_tls_files()` generates a self-signed X.509 certificate for the server's IP + `localhost` (key saved with mode `0o600`).
+  - `serve_axum_tls()` serves **both** the control WebSocket (`wss://<server>:<port>/ws`) and content-addressed blob transfers (`https://<server>:<port>/blobs/{hash}`) over that single port.
+  - Clients trust the server's CA certificate via `[client].tls_ca_path` (or bundled Mozilla `webpki-roots` for public CA certificates) and refuse untrusted certificates or plaintext downgrades.
+- **When TLS paths are omitted (backwards-compatible dev/test mode):**
+  - The server exposes plaintext HTTP on `server.port` plus a length-delimited `rkyv` TCP broker listener on `server.protocol_port` (defaults to `port + 1`, discoverable via `GET /protocol/info`).
 
-> **Sandbox note:** 4 tests in [tests/daemon.rs](../../tests/daemon.rs) call `local_ip_address::local_ip()`, which queries Linux netlink sockets (`StrategyError("The Netlink header type is not the expected")` inside network-restricted sandboxes). Run `cargo test` in a normal environment (with netlink allowed) to exercise those 4 tests.
+## 4. Server Node ([src/net/server/](../../src/net/server/mod.rs))
+
+The server combines three focused modules:
+
+- **[store.rs](../../src/net/server/store.rs)** (`BrokerStore`): Durable `sled` persistence for nodes, folders, ACLs, bounded op-logs, manifests, invites, and pending requests; in-memory session tokens, discoverability windows, and live peer channels; atomic SHA-256-verified blob storage on disk.
+- **[broker.rs](../../src/net/server/broker.rs)**: Handles both WebSocket (`handle_ws_connection`) and TCP (`serve_broker`) streams through one shared `FrameConn` enum—Ed25519 challenge-response handshake, `Ping`/`Pong` heartbeats, Mode A/B pairing, `Unpair`, immediate `ServerAck`, relay-layer echo prevention, directional ACL enforcement (`ReadWrite`, `ReadOnly`, `WriteOnly`), `needs_sync` tracking, fast op-log replay, and manifest reconciliation.
+- **[routes.rs](../../src/net/server/routes.rs)**:
+  - **v2.0.0 routes:**
+    - `GET /ws` — Upgrades to the bidirectional broker WebSocket stream (`wss://<server>/ws`).
+    - `GET /protocol/info` — Returns the broker protocol port (plaintext fallback discovery).
+    - `PUT /blobs/{hash}` — Bearer-authenticated content-addressed upload (verifies SHA-256, rejects >64 MiB and invalid hashes).
+    - `GET /blobs/{hash}` — Bearer-authenticated content-addressed download (`401` if unauthenticated, `404` if missing, `400` if invalid hash format).
+  - **Legacy HTTP routes (kept for compatibility):**
+    - `GET /` — Health check (`"Server serving"`).
+    - `POST /users`, `POST /clients`, `GET /clients/{hash}`, `POST /quit/{hash}`, `POST /send` (`501 Not Implemented`).
+
+## 5. Client Node ([src/net/client/](../../src/net/client/mod.rs))
+
+- **[session.rs](../../src/net/client/session.rs)** (`ClientSession`):
+  - Connects via `connect_wss()` (TLS 1.3 WebSocket + HTTPS blobs) or `connect()` (plaintext TCP + HTTP blobs) behind unified `ClientTransport` and `BlobTransport` enums.
+  - Completes the Ed25519 handshake, keeps the connection alive with heartbeats, and automatically sends `Resume` for any known unpaused folders whose server revision moved ahead while offline.
+  - Holds a `Weak<SessionInner>` in the IO loop task so dropping the last `ClientSession` cleanly closes the socket and stops heartbeats without leaking tasks.
+  - Serializes request-reply RPCs (`create_invite`, `redeem_invite`, `set_discoverable`, `pair_request`, `list_pending`, `approve_pair`, `reject_pair`, `unpair_folder`, `push_mutation`) with `rpc_lock` while letting unsolicited pushes (`ForwardMutate`, `PendingNotice`, `MissedOps`, `RequireManifestReconcile`, `ReconcilePlanReady`) flow independently.
+  - Applies incoming remote updates through `sync::apply::apply_mutation()`, updates the shared `sled` DB cache, records echo suppression entries, and replies `PeerAck`.
+- **[routes.rs](../../src/net/client/routes.rs)**: Retains the legacy `POST /load` and `POST /send` Axum endpoints for backwards compatibility.
+
+## 6. Running the Test Suite
+
+The repo now has **94 passing tests** across six targets:
+
+| Target | Tests | What It Covers | Command |
+|---|---|---|---|
+| Library unit tests | 42 | `protocol` (`rkyv`, wire normalization, invites), `config` & Ed25519 identity, `net::tls` (TLS 1.3 certs & validation), `net::server::store` (TOFU, invites, op-log eviction), `net` routers, `sync` (`apply`, `diff`, `hash`, `reconcile`, `transport`), `daemon::pipeline::process_paired_batch` | `cargo test --lib` |
+| CLI binary tests | 8 | Process bootstrap, `$XDG_RUNTIME_DIR`, mode `0700` fallback dir validation, lock contention, `SIGTERM` cleanup | `cargo test --test cli_bin` |
+| Daemon integration tests | 27 | UDS framing, lock races, mode switching, local/HTTP watching, shared TOML IP/hash re-attachment | `cargo test --test daemon` |
+| Protocol integration tests | 10 | Handshake failure modes (`Unauthenticated`, `InvalidHandshake`, `Unauthorized`, `KeyMismatch`), Mode A/B pairing, `ReadOnly`/`WriteOnly` ACLs, 3-peer fan-out, fast op-log replay, evicted-log manifest reconcile, conflict siblings, path traversal rejection, blob HTTP auth/validation | `cargo test --test protocol` |
+| CLI + multi-daemon test | 1 | Spawns real server and two client daemons exercising `status`, `pair`, `discover`, `pause`, `resume`, `unpair`, and `stop` | `cargo test --test integrations` |
+| TLS 1.3 & live watcher tests | 2 | Single-port `wss://` + `https://` sync, untrusted CA and plaintext downgrade rejection, live 3-daemon bidirectional watcher sync over `wss://` | `cargo test --test tls_and_watcher` |
+| Real-world usage tests | 4 | Full Desktop/Laptop daily project sync (nested + binary + ignores), laptop offline/reconnect catch-up, read-only backup + pause/resume, clean unpair | `cargo test --test usage` |
+
+Run everything at once with `cargo test`.
+
+> **Sandbox note:** A few tests in [tests/daemon.rs](../../tests/daemon.rs) call `local_ip_address::local_ip()`, which queries Linux netlink sockets. If you run inside a restricted sandbox that blocks netlink, run `cargo test` outside the sandbox to exercise those tests.
