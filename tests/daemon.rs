@@ -1142,6 +1142,9 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
     assert_eq!(after_server.server.ip.as_deref(), Some("127.0.0.1"));
     assert_eq!(after_server.server.port, Some(server_port));
 
+    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    wait_for_tcp(server_addr).await;
+
     // 2. Start client daemon on 127.0.0.1 -> registers [client].ip + [client].user_hash in shared config.toml
     //    and registers with the server via POST /clients
     assert_cmd::cargo::cargo_bin_cmd!("f5")
@@ -1168,10 +1171,10 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
         .expect("client user_hash must be persisted in shared config");
     assert_eq!(user_hash.len(), 64);
 
-    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
     let (status, body) =
         send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
     assert_eq!(status, 200);
+
     let net_1 = f5::protocol::decode_rkyv::<NetInfo>(&body).unwrap();
     assert_eq!(net_1.ip, "127.0.0.1");
     assert_eq!(net_1.port, client_port);
