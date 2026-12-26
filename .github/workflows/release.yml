@@ -3,7 +3,9 @@ name: Release
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+      - "v[0-9]+.[0-9]+.[0-9]+\\+*"
 
 permissions:
   contents: read
@@ -17,11 +19,17 @@ jobs:
     name: Verify tag
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
       - name: Tag must match the Cargo.toml version
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          crate="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          crate="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r --arg name "$BIN_NAME" '.packages[] | select(.name == $name) | .version')"
+          if [ -z "$crate" ]; then
+            echo "Package '$BIN_NAME' not found in cargo metadata"
+            exit 1
+          fi
           if [ "$tag" != "$crate" ]; then
             echo "Tag $tag does not match Cargo.toml version $crate"
             exit 1
@@ -38,10 +46,10 @@ jobs:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  ext: "", archive: tar.gz }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", archive: tar.gz }
           - { os: macos-latest,     target: aarch64-apple-darwin,      ext: "", archive: tar.gz }
-          - { os: macos-latest,     target: x86_64-apple-darwin,       ext: "", archive: tar.gz }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin,       ext: "", archive: tar.gz }
           # Windows target is excluded until Unix domain socket IPC is ported to named pipes.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -55,17 +63,27 @@ jobs:
           name="${BIN_NAME}-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}${{ matrix.ext }}" "$name/"
-          cp install.sh uninstall.sh "$name/" 2>/dev/null || true
-          cp -r scripts "$name/" 2>/dev/null || true
-          cp README.md "$name/" 2>/dev/null || true
-          cp LICENSE* "$name/" 2>/dev/null || true
+          for file in install.sh uninstall.sh README.md; do
+            if [ -f "$file" ]; then
+              cp "$file" "$name/"
+            fi
+          done
+          if [ -d scripts ]; then
+            cp -r scripts "$name/"
+          fi
+          shopt -s nullglob
+          for file in LICENSE*; do
+            if [ -f "$file" ]; then
+              cp "$file" "$name/"
+            fi
+          done
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "$name.zip" "$name"
           else
             tar czf "$name.tar.gz" "$name"
           fi
           echo "ASSET=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
@@ -78,23 +96,36 @@ jobs:
     permissions:
       contents: write   # only this job can create releases
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
+        shell: bash
         run: |
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          shopt -s nullglob
+          archives=(*.tar.gz *.zip)
+          if [ ${#archives[@]} -eq 0 ]; then
+            echo "No release archives found in dist/"
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
       - name: Create GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          flags=""
-          # Tags like v1.2.0-rc.1 are marked as pre-releases
-          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          flags=()
+          # Strip SemVer build metadata (+...) so hyphens in build tags don't trigger --prerelease
+          semver_core="${GITHUB_REF_NAME%%+*}"
+          case "$semver_core" in
+            *-*) flags=(--prerelease) ;;
+          esac
+          shopt -s nullglob
+          assets=(dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            $flags
+            "${flags[@]}"
