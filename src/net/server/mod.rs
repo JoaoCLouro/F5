@@ -68,14 +68,15 @@ impl FromRef<ServerState> for Arc<BrokerStore> {
 pub async fn build_server(
     config_path: PathBuf,
     local_config_path: Option<PathBuf>,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) {
     let shared_cfg = match load_toml_config(&config_path) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("Failed to load server config: {e}");
+            let msg = format!("Failed to load server config: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -83,9 +84,10 @@ pub async fn build_server(
     let local_cfg = match load_local_config(&config_path, local_config_path.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("Failed to load local server config: {e}");
+            let msg = format!("Failed to load local server config: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -95,9 +97,10 @@ pub async fn build_server(
     let ip = match resolve_bind_ip(shared_cfg.server.ip.as_deref()) {
         Ok(ip) => ip,
         Err(e) => {
-            eprintln!("Failed to resolve local IP: {e}");
+            let msg = format!("Failed to resolve local IP: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -119,9 +122,10 @@ pub async fn build_server(
     let broker_store = match BrokerStore::open(&state_dir) {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            eprintln!("Failed to open broker store at {:?}: {e}", state_dir);
+            let msg = format!("Failed to open broker store at {:?}: {e}", state_dir);
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -137,27 +141,30 @@ pub async fn build_server(
                 key_path,
                 vec![ip.to_string(), "localhost".into()],
             ) {
-                eprintln!("Failed to prepare TLS certificate files: {e}");
+                let msg = format!("Failed to prepare TLS certificate files: {e}");
+                eprintln!("{msg}");
                 if let Some(tx) = ready {
-                    let _ = tx.send(());
+                    let _ = tx.send(Err(msg));
                 }
                 return;
             }
             match load_tls_acceptor(cert_path, key_path) {
                 Ok(a) => Some(a),
                 Err(e) => {
-                    eprintln!("Failed to load TLS acceptor: {e}");
+                    let msg = format!("Failed to load TLS acceptor: {e}");
+                    eprintln!("{msg}");
                     if let Some(tx) = ready {
-                        let _ = tx.send(());
+                        let _ = tx.send(Err(msg));
                     }
                     return;
                 }
             }
         }
         (Some(_), None) | (None, Some(_)) => {
-            eprintln!("Both server.tls_cert_path and server.tls_key_path must be set");
+            let msg = format!("Both server.tls_cert_path and server.tls_key_path must be set");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -178,9 +185,10 @@ pub async fn build_server(
             Err(_) => match TcpListener::bind((ip, 0)).await {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("Failed to bind protocol listener on {ip}: {e}");
+                    let msg = format!("Failed to bind protocol listener on {ip}: {e}");
+                    eprintln!("{msg}");
                     if let Some(tx) = ready {
-                        let _ = tx.send(());
+                        let _ = tx.send(Err(msg));
                     }
                     return;
                 }
@@ -204,9 +212,10 @@ pub async fn build_server(
     let listener = match TcpListener::bind((ip, port)).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("Failed to bind server on {ip}:{port}: {e}");
+            let msg = format!("Failed to bind server on {ip}:{port}: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -215,7 +224,7 @@ pub async fn build_server(
     let broker_task = proto_listener.map(|pl| tokio::spawn(broker::serve_broker(pl, broker_store)));
 
     if let Some(tx) = ready {
-        let _ = tx.send(());
+        let _ = tx.send(Ok(()));
     }
 
     match tls_acceptor {

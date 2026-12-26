@@ -36,7 +36,7 @@ pub struct AppState<T> {
 pub async fn serve_client(
     config_path: PathBuf,
     local_config_path: Option<PathBuf>,
-    ready: Option<oneshot::Sender<()>>,
+    ready: Option<oneshot::Sender<Result<(), String>>>,
 ) {
     serve_client_with_session(config_path, local_config_path, ready, None, None).await;
 }
@@ -45,16 +45,17 @@ pub async fn serve_client(
 pub async fn serve_client_with_session(
     config_path: PathBuf,
     local_config_path: Option<PathBuf>,
-    ready: Option<oneshot::Sender<()>>,
+    ready: Option<oneshot::Sender<Result<(), String>>>,
     session_slot: Option<Arc<RwLock<Option<ClientSession>>>>,
     local_dbs: Option<Arc<dashmap::DashMap<PathBuf, sled::Db>>>,
 ) {
     let shared_cfg = match load_toml_config(&config_path) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("Failed to load client config: {e}");
+            let msg = format!("Failed to load client config: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -62,9 +63,10 @@ pub async fn serve_client_with_session(
     let local_cfg = match load_local_config(&config_path, local_config_path.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("Failed to load local client config: {e}");
+            let msg = format!("Failed to load local client config: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -74,9 +76,10 @@ pub async fn serve_client_with_session(
     let ip = match resolve_bind_ip(shared_cfg.client.ip.as_deref()) {
         Ok(ip) => ip,
         Err(e) => {
-            eprintln!("Failed to resolve local IP: {e}");
+            let msg = format!("Failed to resolve local IP: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -117,9 +120,10 @@ pub async fn serve_client_with_session(
     let listener = match TcpListener::bind((ip, port)).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("Failed to bind client on {ip}:{port}: {e}");
+            let msg = format!("Failed to bind client on {ip}:{port}: {e}");
+            eprintln!("{msg}");
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(Err(msg));
             }
             return;
         }
@@ -225,7 +229,7 @@ pub async fn serve_client_with_session(
     }
 
     if let Some(tx) = ready {
-        let _ = tx.send(());
+        let _ = tx.send(Ok(()));
     }
 
     if let Err(e) = axum::serve(listener, app).await {

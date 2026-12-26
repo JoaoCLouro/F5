@@ -438,7 +438,11 @@ async fn handle_init(
         )),
         NodeRole::Server => tokio::spawn(build_server(cfg_for_task, local_cfg, Some(ready_tx))),
     };
-    let _ = ready_rx.await;
+    match ready_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => return ControlResponse::Err(msg),
+        Err(_) => return ControlResponse::Err(format!("{role} stopped before it was ready")),
+    }
 
     *guard = Some(ServiceRuntime {
         role,

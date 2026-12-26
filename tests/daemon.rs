@@ -1107,20 +1107,19 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
     let client_runtime = tempfile::tempdir().unwrap();
     let cfg_dir = tempfile::tempdir().unwrap();
 
-    let server_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let client_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Keep all three listeners alive together so the ports are guaranteed distinct.
+    let reserved: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let server_port = reserved[0].local_addr().unwrap().port();
+    let client_port = reserved[1].local_addr().unwrap().port();
+    let protocol_port = reserved[2].local_addr().unwrap().port();
 
     let shared_cfg_path = cfg_dir.path().join("config.toml");
     std::fs::write(
         &shared_cfg_path,
         format!(
-            "conflict_strategy = \"source\"\nignore_patterns = [\".git\"]\n\n[client]\nport = {client_port}\n\n[server]\nport = {server_port}\n"
+            "conflict_strategy = \"source\"\nignore_patterns = [\".git\"]\n\n[client]\nport = {client_port}\n\n[server]\nport = {server_port}\nprotocol_port = {protocol_port}\n"
         ),
     )
     .unwrap();
@@ -1130,6 +1129,8 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
 
     let client_local_path = cfg_dir.path().join("client.local.toml");
     std::fs::write(&client_local_path, "role = \"client\"\n").unwrap();
+
+    drop(reserved);
 
     // 1. Start server daemon with IP_ADD=127.0.0.1 -> registers [server].ip in shared config.toml
     assert_cmd::cargo::cargo_bin_cmd!("f5")
