@@ -6,6 +6,7 @@ use crate::config::{
     NodeRole, load_local_config, load_toml_config, register_server_config, resolve_bind_ip,
     resolve_port,
 };
+use crate::net::tls::{ensure_server_tls_files, load_tls_acceptor, serve_axum_tls};
 use crate::protocol::sync::{NetInfo, User};
 use crate::sync::STATE_DIR_NAME;
 use axum::extract::FromRef;
@@ -126,28 +127,71 @@ pub async fn build_server(
         }
     };
 
-    // Bind the persistent bidirectional protocol listener alongside the HTTP API.
-    let requested_proto_port = shared_cfg
-        .server
-        .protocol_port
-        .unwrap_or_else(|| port.saturating_add(1));
-    let proto_listener = match TcpListener::bind((ip, requested_proto_port)).await {
-        Ok(l) => l,
-        Err(_) => match TcpListener::bind((ip, 0)).await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("Failed to bind protocol listener on {ip}: {e}");
+    let tls_acceptor = match (
+        shared_cfg.server.tls_cert_path.as_deref(),
+        shared_cfg.server.tls_key_path.as_deref(),
+    ) {
+        (Some(cert_path), Some(key_path)) => {
+            if let Err(e) = ensure_server_tls_files(
+                cert_path,
+                key_path,
+                vec![ip.to_string(), "localhost".into()],
+            ) {
+                eprintln!("Failed to prepare TLS certificate files: {e}");
                 if let Some(tx) = ready {
                     let _ = tx.send(());
                 }
                 return;
             }
-        },
+            match load_tls_acceptor(cert_path, key_path) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    eprintln!("Failed to load TLS acceptor: {e}");
+                    if let Some(tx) = ready {
+                        let _ = tx.send(());
+                    }
+                    return;
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            eprintln!("Both server.tls_cert_path and server.tls_key_path must be set");
+            if let Some(tx) = ready {
+                let _ = tx.send(());
+            }
+            return;
+        }
+        (None, None) => None,
     };
-    let actual_proto_port = proto_listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(requested_proto_port);
+
+    // When TLS is enabled, both `wss://<server>/ws` and `https://<server>/blobs/{hash}` share
+    // the single server port. Otherwise keep the plaintext TCP protocol listener for compatibility.
+    let (proto_listener, actual_proto_port) = if tls_acceptor.is_some() {
+        (None, port)
+    } else {
+        let requested_proto_port = shared_cfg
+            .server
+            .protocol_port
+            .unwrap_or_else(|| port.saturating_add(1));
+        let proto_listener = match TcpListener::bind((ip, requested_proto_port)).await {
+            Ok(l) => l,
+            Err(_) => match TcpListener::bind((ip, 0)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("Failed to bind protocol listener on {ip}: {e}");
+                    if let Some(tx) = ready {
+                        let _ = tx.send(());
+                    }
+                    return;
+                }
+            },
+        };
+        let actual_proto_port = proto_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(requested_proto_port);
+        (Some(proto_listener), actual_proto_port)
+    };
 
     let state = ServerState {
         users: Arc::new(DashMap::new()),
@@ -168,14 +212,22 @@ pub async fn build_server(
         }
     };
 
-    let broker_task = tokio::spawn(broker::serve_broker(proto_listener, broker_store));
+    let broker_task =
+        proto_listener.map(|pl| tokio::spawn(broker::serve_broker(pl, broker_store)));
 
     if let Some(tx) = ready {
         let _ = tx.send(());
     }
 
-    if let Err(e) = axum::serve(listener, app).await {
-        eprintln!("Server error: {e}");
+    match tls_acceptor {
+        Some(acceptor) => serve_axum_tls(listener, app, acceptor).await,
+        None => {
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("Server error: {e}");
+            }
+        }
     }
-    broker_task.abort();
+    if let Some(task) = broker_task {
+        task.abort();
+    }
 }

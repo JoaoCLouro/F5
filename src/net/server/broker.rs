@@ -12,6 +12,7 @@ use crate::protocol::wire::{
     wire_codec,
 };
 use crate::protocol::{decode_rkyv, encode_rkyv};
+use axum::extract::ws::{Message as WsMessage, WebSocket};
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures::{SinkExt, StreamExt};
@@ -25,16 +26,22 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOUND_CHANNEL_CAP: usize = 256;
 
-type FramedStream = Framed<TcpStream, LengthDelimitedCodec>;
+/// Unified bidirectional transport carrying `rkyv`-encoded [`WireFrame`] payloads
+/// over either a raw length-delimited TCP stream or an upgraded WebSocket (`wss://`).
+enum FrameConn {
+    Tcp(Framed<TcpStream, LengthDelimitedCodec>),
+    Ws(WebSocket),
+}
 
-/// Accepts outbound client protocol streams and drives each connection's lifecycle.
+/// Accepts outbound client TCP protocol streams and drives each connection's lifecycle.
 pub async fn serve_broker(listener: TcpListener, store: Arc<BrokerStore>) {
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
                 let store = Arc::clone(&store);
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, store).await {
+                    let conn = FrameConn::Tcp(Framed::new(stream, wire_codec()));
+                    if let Err(e) = handle_connection(conn, store).await {
                         eprintln!("Protocol connection closed with error: {e}");
                     }
                 });
@@ -47,44 +54,77 @@ pub async fn serve_broker(listener: TcpListener, store: Arc<BrokerStore>) {
     }
 }
 
-/// Serializes and sends a single `WireFrame` over the framed TCP stream.
-async fn send_frame(framed: &mut FramedStream, frame: &WireFrame) -> Result<(), String> {
+/// Drives a single upgraded WebSocket (`wss://<server>/ws`) connection through the same
+/// handshake, pairing, relay, and catch-up logic as TCP broker connections.
+pub async fn handle_ws_connection(ws: WebSocket, store: Arc<BrokerStore>) {
+    if let Err(e) = handle_connection(FrameConn::Ws(ws), store).await {
+        eprintln!("WebSocket protocol connection closed with error: {e}");
+    }
+}
+
+/// Serializes and sends a single `WireFrame` over TCP or binary WebSocket framing.
+async fn send_frame(conn: &mut FrameConn, frame: &WireFrame) -> Result<(), String> {
     let encoded = encode_rkyv(frame)?;
-    framed
-        .send(Bytes::copy_from_slice(&encoded))
-        .await
-        .map_err(|e| format!("Failed to send wire frame: {e}"))
+    let bytes = Bytes::copy_from_slice(&encoded);
+    match conn {
+        FrameConn::Tcp(framed) => framed
+            .send(bytes)
+            .await
+            .map_err(|e| format!("Failed to send wire frame: {e}")),
+        FrameConn::Ws(ws) => ws
+            .send(WsMessage::Binary(bytes))
+            .await
+            .map_err(|e| format!("Failed to send WebSocket frame: {e}")),
+    }
 }
 
 /// Receives and decodes the next `WireFrame`, returning `Ok(None)` on clean EOF.
-async fn recv_frame(framed: &mut FramedStream) -> Result<Option<WireFrame>, String> {
-    match framed.next().await {
-        None => Ok(None),
-        Some(Ok(bytes)) => decode_rkyv::<WireFrame>(&bytes).map(Some),
-        Some(Err(e)) => Err(format!("Transport framing error: {e}")),
+/// Transparently responds to WebSocket-level `Ping` frames.
+async fn recv_frame(conn: &mut FrameConn) -> Result<Option<WireFrame>, String> {
+    match conn {
+        FrameConn::Tcp(framed) => match framed.next().await {
+            None => Ok(None),
+            Some(Ok(bytes)) => decode_rkyv::<WireFrame>(&bytes).map(Some),
+            Some(Err(e)) => Err(format!("Transport framing error: {e}")),
+        },
+        FrameConn::Ws(ws) => loop {
+            match ws.recv().await {
+                None => return Ok(None),
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    return decode_rkyv::<WireFrame>(&bytes).map(Some);
+                }
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                Some(Ok(WsMessage::Pong(_))) => continue,
+                Some(Ok(WsMessage::Close(_))) => return Ok(None),
+                Some(Ok(WsMessage::Text(_))) => {
+                    return Err("Expected binary WebSocket frame".into());
+                }
+                Some(Err(e)) => return Err(format!("WebSocket error: {e}")),
+            }
+        },
     }
 }
 
 /// Runs the full lifecycle for one client connection: handshake, registration, and bidirectional message loop.
-async fn handle_connection(stream: TcpStream, store: Arc<BrokerStore>) -> Result<(), String> {
-    let mut framed = Framed::new(stream, wire_codec());
-
+async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Result<(), String> {
     // 1. Mandatory Ed25519 challenge-response handshake before any control/sync frames.
     let node_id = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        perform_server_handshake(&mut framed, &store),
+        perform_server_handshake(&mut conn, &store),
     )
     .await
     {
         Ok(Ok(id)) => id,
         Ok(Err((code, msg))) => {
-            let _ = send_frame(&mut framed, &WireFrame::Error { code, message: msg.clone() }).await;
+            let _ = send_frame(&mut conn, &WireFrame::Error { code, message: msg.clone() }).await;
             return Err(msg);
         }
         Err(_) => {
             let msg = "Handshake timed out".to_string();
             let _ = send_frame(
-                &mut framed,
+                &mut conn,
                 &WireFrame::Error {
                     code: ProtocolErrorCode::InvalidHandshake,
                     message: msg.clone(),
@@ -103,13 +143,13 @@ async fn handle_connection(stream: TcpStream, store: Arc<BrokerStore>) -> Result
         tokio::select! {
             outbound = out_rx.recv() => match outbound {
                 Some(frame) => {
-                    if let Err(e) = send_frame(&mut framed, &frame).await {
+                    if let Err(e) = send_frame(&mut conn, &frame).await {
                         break Err(e);
                     }
                 }
                 None => break Ok(()),
             },
-            incoming = recv_frame(&mut framed) => match incoming {
+            incoming = recv_frame(&mut conn) => match incoming {
                 Ok(Some(frame)) => {
                     if let Err(e) = dispatch_authenticated_frame(&node_id, frame, &store, &out_tx).await {
                         break Err(e);
@@ -127,7 +167,7 @@ async fn handle_connection(stream: TcpStream, store: Arc<BrokerStore>) -> Result
 
 /// Executes the server side of the Ed25519 challenge-response handshake and returns the verified `NodeID`.
 async fn perform_server_handshake(
-    framed: &mut FramedStream,
+    framed: &mut FrameConn,
     store: &BrokerStore,
 ) -> Result<String, (ProtocolErrorCode, String)> {
     let Some(hello) = recv_frame(framed)

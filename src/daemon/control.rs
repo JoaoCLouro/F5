@@ -416,12 +416,14 @@ async fn handle_init(
     let cfg_for_task = cfg.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let session_slot = Arc::clone(&state.session);
+    let dbs_for_client = Arc::clone(&state.dbs);
     let handler = match role {
         NodeRole::Client => tokio::spawn(serve_client_with_session(
             cfg_for_task,
             local_cfg,
             Some(ready_tx),
             Some(session_slot),
+            Some(dbs_for_client),
         )),
         NodeRole::Server => tokio::spawn(build_server(cfg_for_task, local_cfg, Some(ready_tx))),
     };

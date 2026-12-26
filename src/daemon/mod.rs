@@ -37,7 +37,7 @@ pub(crate) struct DaemonState {
     pub(crate) runtime: Mutex<Option<ServiceRuntime>>,
     pub(crate) session: Arc<RwLock<Option<ClientSession>>>,
     pub(crate) watchers: DashMap<(String, String), WatchEntry>,
-    pub(crate) dbs: DashMap<PathBuf, sled::Db>,
+    pub(crate) dbs: Arc<DashMap<PathBuf, sled::Db>>,
     pub(crate) fs_tx: mpsc::Sender<WatchBatch>,
 }
 
@@ -78,7 +78,7 @@ async fn async_main(sock_path: &Path) -> Result<(), SyncerError> {
         runtime: Mutex::new(None),
         session: Arc::new(RwLock::new(None)),
         watchers: DashMap::new(),
-        dbs: DashMap::new(),
+        dbs: Arc::new(DashMap::new()),
         fs_tx,
     });
 

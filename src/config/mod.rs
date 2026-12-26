@@ -40,6 +40,8 @@ pub struct ClientConfig {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_path: Option<PathBuf>,
 }
 
 /// Shared server settings stored in the `[server]` table of the shared TOML config.
@@ -51,6 +53,10 @@ pub struct ServerConfig {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
 }
 
 /// Shared configuration loaded from a single TOML file (`config.toml`).

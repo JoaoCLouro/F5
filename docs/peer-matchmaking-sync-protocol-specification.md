@@ -210,22 +210,21 @@ Full-duplex links prevent infinite write-back loops through coordinated relay an
 
 ## 6. Current Implementation Status & Planned Improvements
 
-The v2.0.0 protocol logic (`protocol::wire`, `sync::apply`, `net::server::{store, broker}`, `net::client::session`, daemon control handlers, and CLI commands) is implemented using the crate's existing zero-extra-dependency stack. The following gaps and next improvements remain between the current build and the full target specification:
+The v2.0.0 protocol logic (`protocol::wire`, `sync::apply`, `net::tls`, `net::server::{store, broker}`, `net::client::session`, `daemon::pipeline` paired-folder bridge, daemon control handlers, and CLI commands) is implemented and covered by unit and integration tests.
 
-### 6.1 Transport Upgrade: TLS 1.3 / `wss://` (Gap vs. Sections 1, 2.1, 5.1)
+### 6.1 Transport Upgrade: TLS 1.3 / `wss://` (Implemented)
 
-* **Current state:** The bidirectional control stream runs length-delimited `rkyv` frames over plaintext TCP (`server.protocol_port`), and blob transfers run over plaintext HTTP/1.1 (`PUT/GET /blobs/{hash}`).
-* **Planned upgrade:** Add `tokio-rustls` (TLS 1.3), `axum`'s `ws` feature, and `tokio-tungstenite` so all control frames travel over a single `wss://<server>/ws` endpoint and blobs over `https://` on the same port. This encrypts traffic in transit, prevents MITM attacks, and simplifies NAT/firewall/reverse-proxy setup by eliminating the separate `protocol_port`.
+* When `[server].tls_cert_path` and `[server].tls_key_path` are configured (auto-generating a self-signed certificate with owner-only `0o600` key if absent), the server serves both `wss://<server>/ws` and `https://<server>/blobs/{hash}` over TLS 1.3 on the single `server.port`.
+* Clients configured with `[client].tls_ca_path` (or `[server].tls_cert_path`) connect via `ClientSession::connect_wss` using TLS 1.3 and transfer blobs over HTTPS with bearer session auth. Plaintext TCP + HTTP/1.1 remain available when TLS paths are omitted for backwards compatibility.
 
-### 6.2 Wiring `DirectoryWatcher` into `ClientSession::push_mutation`
+### 6.2 `DirectoryWatcher` → `ClientSession::push_mutation` Bridge (Implemented)
 
-* **Current state:** `daemon::pipeline` still drives the legacy `RequestAction` line-diff transport (`send_to_destination`). Remote v2.0.0 updates are applied via `sync::apply::apply_mutation` and populate `ClientSession::echo_suppressor()`, while local watcher events are not yet routed to `ClientSession::push_mutation`.
-* **Planned upgrade:** When a watched directory matches a paired `FolderID` in `ClientSession`, route debounced `WatchBatch` events through a new v2.0.0 push path:
-  1. Skip the folder if `paused` is `true` or ACL is `ReadOnly`.
-  2. Hash the changed file (or `None` on deletion) and check `echo_suppressor().check_and_consume(folder_id, rel_path, current_hash)` so remote-applied writes are dropped without re-uploading.
-  3. Look up the previous committed hash (`base_hash`) in the local `sled` store.
-  4. Upload blob bytes (if any) via `ClientSession::upload_blob` and send `ClientSession::push_mutation`.
-  5. Commit the updated `FileMetaData` (and `last_seen_rev`) only after `ServerAck` succeeds, preserving commit-after-delivery crash safety.
+* `daemon::pipeline` routes watched batches targeting `folder://<folder_id>` (or `broker` / `wss://` / `https://` for a paired root) through `process_paired_batch`:
+  1. Skips the batch when the folder is `paused` or `ReadOnly`.
+  2. Hashes each changed file (or `None` on deletion) and consumes matching `EchoSuppressor` records while keeping local `base_hash` metadata current.
+  3. Performs touch-only / no-op fast paths before uploading.
+  4. Uploads blobs and sends `ClientSession::push_mutation`, committing updated `FileMetaData` to the shared `sled` DB only after `ServerAck` succeeds.
+* `ClientSession::apply_and_ack` shares the daemon's `DashMap` DB cache (opened atomically via `Entry` in `sync::store::get_or_open_db`) so remote applies update `base_hash` immediately without racing the watcher debounce window.
 
 ### 6.3 Additional Planned Hardening & Features
 

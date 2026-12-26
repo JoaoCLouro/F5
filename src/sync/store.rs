@@ -20,17 +20,20 @@ pub fn init_db(root: &Path) -> Result<sled::Db, SyncerError> {
     sled::open(&db_path).map_err(|e| SyncerError::DatabaseError(e.to_string()))
 }
 
-/// Returns a cached sled handle for `source_root` or opens it on demand.
+/// Returns a cached sled handle for `source_root` or opens it atomically on demand.
 pub fn get_or_open_db(
     dbs: &DashMap<PathBuf, sled::Db>,
     source_root: &Path,
 ) -> Result<sled::Db, SyncerError> {
-    if let Some(db) = dbs.get(source_root) {
-        return Ok(db.clone());
+    use dashmap::mapref::entry::Entry;
+    match dbs.entry(source_root.to_path_buf()) {
+        Entry::Occupied(entry) => Ok(entry.get().clone()),
+        Entry::Vacant(slot) => {
+            let db = init_db(source_root)?;
+            slot.insert(db.clone());
+            Ok(db)
+        }
     }
-    let db = init_db(source_root)?;
-    dbs.insert(source_root.to_path_buf(), db.clone());
-    Ok(db)
 }
 
 /// Loads the historical `FileMetaData` for a given relative path from the sled database.

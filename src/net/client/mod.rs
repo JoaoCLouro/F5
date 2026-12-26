@@ -38,7 +38,7 @@ pub async fn serve_client(
     local_config_path: Option<PathBuf>,
     ready: Option<oneshot::Sender<()>>,
 ) {
-    serve_client_with_session(config_path, local_config_path, ready, None).await;
+    serve_client_with_session(config_path, local_config_path, ready, None, None).await;
 }
 
 /// Starts the client HTTP node and optionally establishes a broker `ClientSession` if a server is configured.
@@ -47,6 +47,7 @@ pub async fn serve_client_with_session(
     local_config_path: Option<PathBuf>,
     ready: Option<oneshot::Sender<()>>,
     session_slot: Option<Arc<RwLock<Option<ClientSession>>>>,
+    local_dbs: Option<Arc<dashmap::DashMap<PathBuf, sled::Db>>>,
 ) {
     let shared_cfg = match load_toml_config(&config_path) {
         Ok(cfg) => cfg,
@@ -146,36 +147,83 @@ pub async fn serve_client_with_session(
             }
             if let Ok(signing_key) = identity::load_or_create_key(&key_path) {
                 let http_authority = format_authority(server_ip, server_port);
-                let proto_port = match shared_cfg.server.protocol_port {
-                    Some(p) if p > 0 => Some(p),
-                    _ => tokio::time::timeout(
-                        Duration::from_millis(500),
-                        fetch_protocol_port(&http_authority),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-                };
-                if let Some(pp) = proto_port {
-                    let proto_addr = format_authority(server_ip, pp);
-                    let folders_path = config_path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.join(STATE_DIR_NAME).join("folders.toml"))
-                        .unwrap_or_else(|| PathBuf::from(STATE_DIR_NAME).join("folders.toml"));
-                    if let Ok(Ok(session)) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        ClientSession::connect(
-                            http_authority,
-                            proto_addr,
-                            signing_key,
-                            folders_path,
-                        ),
-                    )
-                    .await
-                    {
-                        *slot.write().await = Some(session);
+                let folders_path = config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join(STATE_DIR_NAME).join("folders.toml"))
+                    .unwrap_or_else(|| PathBuf::from(STATE_DIR_NAME).join("folders.toml"));
+
+                let tls_ca = shared_cfg
+                    .client
+                    .tls_ca_path
+                    .as_deref()
+                    .or(shared_cfg.server.tls_cert_path.as_deref());
+
+                let connected = if let Some(ca_path) = tls_ca {
+                    let ca_pem = std::fs::read(ca_path).ok();
+                    if let (Some(pem), Ok(server_name)) = (
+                        ca_pem,
+                        crate::net::tls::parse_server_name(server_ip),
+                    ) {
+                        if let Ok(tls_cfg) =
+                            crate::net::tls::build_tls_client_config(Some(&pem))
+                        {
+                            let ws_url = format!("wss://{http_authority}/ws");
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ClientSession::connect_wss(
+                                    ws_url,
+                                    http_authority,
+                                    tls_cfg,
+                                    server_name,
+                                    signing_key,
+                                    folders_path,
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    let proto_port = match shared_cfg.server.protocol_port {
+                        Some(p) if p > 0 => Some(p),
+                        _ => tokio::time::timeout(
+                            Duration::from_millis(500),
+                            fetch_protocol_port(&http_authority),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    };
+                    if let Some(pp) = proto_port {
+                        let proto_addr = format_authority(server_ip, pp);
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ClientSession::connect(
+                                http_authority,
+                                proto_addr,
+                                signing_key,
+                                folders_path,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(session) = connected {
+                    if let Some(dbs) = local_dbs {
+                        session.attach_local_dbs(dbs).await;
+                    }
+                    *slot.write().await = Some(session);
                 }
             }
         }

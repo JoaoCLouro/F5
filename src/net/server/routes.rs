@@ -1,3 +1,4 @@
+use crate::net::server::broker::handle_ws_connection;
 use crate::net::server::store::BrokerStore;
 use crate::net::server::{ClientPool, ServerState, UserPool};
 use crate::protocol::sync::{ClientRegistration, NetInfo, User};
@@ -6,8 +7,9 @@ use crate::sync::hash::sha256_bytes;
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
     routing::{get, post, put},
 };
 use std::sync::Arc;
@@ -22,6 +24,7 @@ pub fn setup_routes(pool: UserPool) -> Router {
 pub fn setup_routes_with_state(state: ServerState) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/ws", get(ws_upgrade))
         .route("/protocol/info", get(protocol_info))
         .route("/blobs/{hash}", put(upload_blob).get(download_blob))
         .route("/users", post(create_user))
@@ -34,6 +37,15 @@ pub fn setup_routes_with_state(state: ServerState) -> Router {
 
 pub async fn root() -> &'static str {
     "Server serving"
+}
+
+/// Upgrades an incoming HTTP/HTTPS connection to a persistent bidirectional WebSocket
+/// stream handled by the broker protocol (`wss://<server>/ws`).
+pub async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(broker): State<Arc<BrokerStore>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, broker))
 }
 
 /// Returns the TCP port hosting the bidirectional protocol stream.

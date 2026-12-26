@@ -21,16 +21,163 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
-use tokio_util::codec::Framed;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
+use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use walkdir::WalkDir;
+
+/// Bidirectional client frame transport over either length-delimited TCP or `wss://`.
+enum ClientTransport {
+    Tcp(Framed<TcpStream, LengthDelimitedCodec>),
+    Ws(WebSocketStream<MaybeTlsStream<TcpStream>>),
+}
+
+impl ClientTransport {
+    /// Serializes and sends a single `WireFrame`.
+    async fn send_wire(&mut self, frame: &WireFrame) -> Result<(), SyncerError> {
+        let encoded = encode_rkyv(frame).map_err(SyncerError::Communication)?;
+        let bytes = Bytes::copy_from_slice(&encoded);
+        match self {
+            ClientTransport::Tcp(framed) => framed
+                .send(bytes)
+                .await
+                .map_err(|e| SyncerError::Communication(format!("Failed to send frame: {e}"))),
+            ClientTransport::Ws(ws) => ws
+                .send(WsMessage::Binary(bytes))
+                .await
+                .map_err(|e| SyncerError::Communication(format!("Failed to send WS frame: {e}"))),
+        }
+    }
+
+    /// Sends a WebSocket-level `Ping` when running over `wss://`, or a `WireFrame::Ping` on TCP.
+    async fn send_heartbeat(&mut self) -> Result<(), SyncerError> {
+        match self {
+            ClientTransport::Tcp(_) => self.send_wire(&WireFrame::Ping { timestamp: now_secs() }).await,
+            ClientTransport::Ws(ws) => ws
+                .send(WsMessage::Ping(Bytes::new()))
+                .await
+                .map_err(|e| SyncerError::Communication(format!("Failed to send WS ping: {e}"))),
+        }
+    }
+
+    /// Receives and decodes the next `WireFrame`, returning `Ok(None)` on clean EOF.
+    async fn recv_wire(&mut self) -> Result<Option<WireFrame>, SyncerError> {
+        match self {
+            ClientTransport::Tcp(framed) => match framed.next().await {
+                None => Ok(None),
+                Some(Ok(bytes)) => decode_rkyv::<WireFrame>(&bytes)
+                    .map(Some)
+                    .map_err(SyncerError::Communication),
+                Some(Err(e)) => Err(SyncerError::Communication(format!(
+                    "Transport framing error: {e}"
+                ))),
+            },
+            ClientTransport::Ws(ws) => loop {
+                match ws.next().await {
+                    None => return Ok(None),
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        return decode_rkyv::<WireFrame>(&bytes)
+                            .map(Some)
+                            .map_err(SyncerError::Communication);
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = ws.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => continue,
+                    Some(Ok(WsMessage::Close(_))) => return Ok(None),
+                    Some(Ok(WsMessage::Text(_))) => {
+                        return Err(SyncerError::Communication(
+                            "Expected binary WebSocket frame".into(),
+                        ));
+                    }
+                    Some(Err(e)) => {
+                        return Err(SyncerError::Communication(format!("WebSocket error: {e}")));
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Out-of-band blob transfer transport supporting plaintext HTTP/1.1 or TLS 1.3 HTTPS.
+#[derive(Clone)]
+enum BlobTransport {
+    Http {
+        authority: String,
+    },
+    Https {
+        authority: String,
+        server_name: ServerName<'static>,
+        connector: TlsConnector,
+    },
+}
+
+impl BlobTransport {
+    /// Uploads bytes to `PUT /blobs/{hash}` authenticated with a bearer session token.
+    async fn put(&self, hash: &str, bearer_token: &str, payload: &[u8]) -> Result<(), SyncerError> {
+        match self {
+            BlobTransport::Http { authority } => {
+                let mut stream = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!("Failed to connect for blob upload: {e}"))
+                })?;
+                blob_put_on_stream(&mut stream, authority, hash, bearer_token, payload).await
+            }
+            BlobTransport::Https {
+                authority,
+                server_name,
+                connector,
+            } => {
+                let tcp = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!("Failed to connect for TLS blob upload: {e}"))
+                })?;
+                let mut tls = connector
+                    .connect(server_name.clone(), tcp)
+                    .await
+                    .map_err(|e| SyncerError::Communication(format!("TLS handshake failed: {e}")))?;
+                blob_put_on_stream(&mut tls, authority, hash, bearer_token, payload).await
+            }
+        }
+    }
+
+    /// Downloads bytes from `GET /blobs/{hash}` with bearer auth and verifies SHA-256.
+    async fn get(&self, hash: &str, bearer_token: &str) -> Result<Vec<u8>, SyncerError> {
+        match self {
+            BlobTransport::Http { authority } => {
+                let mut stream = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!("Failed to connect for blob download: {e}"))
+                })?;
+                blob_get_on_stream(&mut stream, authority, hash, bearer_token).await
+            }
+            BlobTransport::Https {
+                authority,
+                server_name,
+                connector,
+            } => {
+                let tcp = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!(
+                        "Failed to connect for TLS blob download: {e}"
+                    ))
+                })?;
+                let mut tls = connector
+                    .connect(server_name.clone(), tcp)
+                    .await
+                    .map_err(|e| SyncerError::Communication(format!("TLS handshake failed: {e}")))?;
+                blob_get_on_stream(&mut tls, authority, hash, bearer_token).await
+            }
+        }
+    }
+}
 
 static OP_SEQ: AtomicU64 = AtomicU64::new(0);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,11 +193,12 @@ pub struct ClientSession {
 /// dropping the last external handle closes the socket cleanly.
 struct SessionInner {
     node_id: String,
-    server_http_authority: String,
+    blob: BlobTransport,
     server_proto_addr: String,
     folders_path: PathBuf,
     folders: DashMap<String, LocalFolderState>,
     echo: EchoSuppressor,
+    local_dbs: RwLock<Option<Arc<DashMap<PathBuf, sled::Db>>>>,
     session_token: RwLock<Option<String>>,
     connected: AtomicBool,
     out_tx: mpsc::Sender<WireFrame>,
@@ -62,35 +210,79 @@ struct SessionInner {
 }
 
 impl ClientSession {
-    /// Connects to the server broker, completes the Ed25519 challenge-response handshake,
-    /// spawns the bidirectional reader/writer/heartbeat tasks, and resumes active folders.
+    /// Connects to the server broker over plaintext TCP, completes the Ed25519 challenge-response
+    /// handshake, spawns the bidirectional reader/writer/heartbeat tasks, and resumes active folders.
     pub async fn connect(
         server_http_authority: String,
         server_proto_addr: String,
         signing_key: SigningKey,
         folders_path: PathBuf,
     ) -> Result<Self, SyncerError> {
-        let node_id = client_id_hex(&signing_key.verifying_key());
         let stream = TcpStream::connect(&server_proto_addr).await.map_err(|e| {
             SyncerError::Communication(format!(
                 "Failed to connect to broker at {server_proto_addr}: {e}"
             ))
         })?;
-        let mut framed = Framed::new(stream, wire_codec());
+        let transport = ClientTransport::Tcp(Framed::new(stream, wire_codec()));
+        let blob = BlobTransport::Http {
+            authority: server_http_authority,
+        };
+        Self::finish_connect(transport, blob, server_proto_addr, signing_key, folders_path).await
+    }
 
+    /// Connects to the server broker over TLS 1.3 WebSocket (`wss://<server>/ws`) and transfers
+    /// content-addressed blobs over TLS 1.3 HTTPS on the same server authority.
+    pub async fn connect_wss(
+        ws_url: String,
+        server_https_authority: String,
+        tls_client_config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        signing_key: SigningKey,
+        folders_path: PathBuf,
+    ) -> Result<Self, SyncerError> {
+        let connector = TlsConnector::from(Arc::clone(&tls_client_config));
+        let (ws_stream, _) = connect_async_tls_with_config(
+            &ws_url,
+            None,
+            false,
+            Some(Connector::Rustls(tls_client_config)),
+        )
+        .await
+        .map_err(|e| {
+            SyncerError::Communication(format!("Failed to connect WSS to {ws_url}: {e}"))
+        })?;
+        let transport = ClientTransport::Ws(ws_stream);
+        let blob = BlobTransport::Https {
+            authority: server_https_authority,
+            server_name,
+            connector,
+        };
+        Self::finish_connect(transport, blob, ws_url, signing_key, folders_path).await
+    }
+
+    /// Shared handshake, state setup, IO loop spawn, and resume sequence for TCP and WSS sessions.
+    async fn finish_connect(
+        mut transport: ClientTransport,
+        blob: BlobTransport,
+        server_proto_addr: String,
+        signing_key: SigningKey,
+        folders_path: PathBuf,
+    ) -> Result<Self, SyncerError> {
+        let node_id = client_id_hex(&signing_key.verifying_key());
         let (session_token, active_folders) =
-            perform_client_handshake(&mut framed, &node_id, &signing_key).await?;
+            perform_client_handshake(&mut transport, &node_id, &signing_key).await?;
 
         let folders = load_local_folders(&folders_path);
         let (out_tx, out_rx) = mpsc::channel::<WireFrame>(256);
 
         let inner = Arc::new(SessionInner {
             node_id,
-            server_http_authority,
+            blob,
             server_proto_addr,
             folders_path,
             folders,
             echo: EchoSuppressor::new(),
+            local_dbs: RwLock::new(None),
             session_token: RwLock::new(Some(session_token)),
             connected: AtomicBool::new(true),
             out_tx: out_tx.clone(),
@@ -102,7 +294,7 @@ impl ClientSession {
         });
 
         let session = Self { inner };
-        session.spawn_io_loop(framed, out_rx);
+        session.spawn_io_loop(transport, out_rx);
         session.resume_known_folders(active_folders).await;
         Ok(session)
     }
@@ -122,9 +314,34 @@ impl ClientSession {
         self.inner.echo.clone()
     }
 
+    /// Attaches the daemon's shared `sled` DB cache so remote applies immediately keep
+    /// local `base_hash` metadata in sync without racing the watcher debounce window.
+    pub async fn attach_local_dbs(&self, dbs: Arc<DashMap<PathBuf, sled::Db>>) {
+        *self.inner.local_dbs.write().await = Some(dbs);
+    }
+
     /// Returns a snapshot of all locally mapped folders (`FolderID -> local_root_path`).
     pub fn list_folders(&self) -> Vec<LocalFolderState> {
         self.inner.folders.iter().map(|e| e.value().clone()).collect()
+    }
+
+    /// Looks up a single locally mapped folder by its `FolderID`.
+    pub fn get_folder(&self, folder_id: &str) -> Option<LocalFolderState> {
+        self.inner.folders.get(folder_id).map(|e| e.value().clone())
+    }
+
+    /// Finds the locally mapped folder whose root path matches `path` (comparing canonical paths when possible).
+    pub fn find_folder_by_path(&self, path: &Path) -> Option<LocalFolderState> {
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.inner.folders.iter().find_map(|entry| {
+            let root = Path::new(&entry.local_root_path);
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            if root_canon == target {
+                Some(entry.value().clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Formats a human-readable summary of node identity, broker state, and paired folders.
@@ -488,7 +705,7 @@ impl ClientSession {
             .await
             .clone()
             .ok_or_else(|| SyncerError::Communication("Missing session token".into()))?;
-        http_blob_put(&self.inner.server_http_authority, hash, &token, bytes).await
+        self.inner.blob.put(hash, &token, bytes).await
     }
 
     /// Downloads and SHA-256-verifies a content-addressed blob using the active bearer session token.
@@ -500,7 +717,7 @@ impl ClientSession {
             .await
             .clone()
             .ok_or_else(|| SyncerError::Communication("Missing session token".into()))?;
-        http_blob_get(&self.inner.server_http_authority, hash, &token).await
+        self.inner.blob.get(hash, &token).await
     }
 
     /// Saves or updates a local `FolderID -> local_root_path` mapping in memory and on disk.
@@ -559,7 +776,7 @@ impl ClientSession {
     /// Spawns the background task driving heartbeats, outbound writes, and incoming frame dispatch.
     fn spawn_io_loop(
         &self,
-        mut framed: Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
+        mut transport: ClientTransport,
         mut out_rx: mpsc::Receiver<WireFrame>,
     ) {
         let weak_inner = Arc::downgrade(&self.inner);
@@ -574,33 +791,26 @@ impl ClientSession {
                         if weak_inner.upgrade().is_none() {
                             break;
                         }
-                        let ping = WireFrame::Ping { timestamp: now_secs() };
-                        if let Ok(bytes) = encode_rkyv(&ping) {
-                            if framed.send(Bytes::copy_from_slice(&bytes)).await.is_err() {
-                                break;
-                            }
+                        if transport.send_heartbeat().await.is_err() {
+                            break;
                         }
                     }
                     outbound = out_rx.recv() => match outbound {
                         Some(frame) => {
-                            let Ok(bytes) = encode_rkyv(&frame) else { continue; };
-                            if framed.send(Bytes::copy_from_slice(&bytes)).await.is_err() {
+                            if transport.send_wire(&frame).await.is_err() {
                                 break;
                             }
                         }
                         None => break,
                     },
-                    incoming = framed.next() => match incoming {
-                        Some(Ok(bytes)) => {
+                    incoming = transport.recv_wire() => match incoming {
+                        Ok(Some(frame)) => {
                             let Some(inner) = weak_inner.upgrade() else {
                                 break;
                             };
-                            let Ok(frame) = decode_rkyv::<WireFrame>(&bytes) else {
-                                continue;
-                            };
                             inner.handle_incoming_frame(frame).await;
                         }
-                        Some(Err(_)) | None => break,
+                        Ok(None) | Err(_) => break,
                     }
                 }
             }
@@ -759,7 +969,7 @@ impl SessionInner {
             let Some(token) = self.session_token.read().await.clone() else {
                 return;
             };
-            match http_blob_get(&self.server_http_authority, hash, &token).await {
+            match self.blob.get(hash, &token).await {
                 Ok(bytes) => Some(bytes),
                 Err(e) => {
                     eprintln!("Failed to download blob {hash}: {e}");
@@ -779,7 +989,47 @@ impl SessionInner {
         })
         .await;
 
-        if let Ok(Ok(_)) = res {
+        if let Ok(Ok(outcome)) = res {
+            use crate::sync::apply::ApplyOutcome;
+            if matches!(
+                outcome,
+                ApplyOutcome::Applied
+                    | ApplyOutcome::Deleted
+                    | ApplyOutcome::ConflictAppliedRemote
+            ) {
+                if let Some(dbs) = self.local_dbs.read().await.clone() {
+                    let root_db = PathBuf::from(&folder.local_root_path);
+                    let rel = envelope.rel_path.clone();
+                    let new_hash = envelope.new_hash.clone();
+                    let size = envelope.size;
+                    let modified_time = envelope.modified_time;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = crate::sync::store::get_or_open_db(&dbs, &root_db) {
+                            match new_hash {
+                                Some(hash) => {
+                                    let meta = crate::protocol::sync::FileMetaData {
+                                        relative_path: rel.clone(),
+                                        size,
+                                        modified_time,
+                                        hash,
+                                    };
+                                    if let Ok(bytes) = encode_rkyv(&meta) {
+                                        let _ = crate::sync::store::save_raw_meta(
+                                            &db,
+                                            &rel,
+                                            bytes.as_ref(),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    let _ = crate::sync::store::remove_meta(&db, &rel);
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
             self.advance_rev(&envelope.folder_id, envelope.rev);
             let _ = self
                 .out_tx
@@ -806,9 +1056,7 @@ impl SessionInner {
 
         // Pull missing remote files
         for entry in plan.pull_list {
-            let Ok(bytes) =
-                http_blob_get(&self.server_http_authority, &entry.sha256, &token).await
-            else {
+            let Ok(bytes) = self.blob.get(&entry.sha256, &token).await else {
                 continue;
             };
             let env = MutationEnvelope {
@@ -834,9 +1082,7 @@ impl SessionInner {
 
         // Resolve conflicts via configured strategy
         for conflict in plan.conflicts {
-            let Ok(bytes) =
-                http_blob_get(&self.server_http_authority, &conflict.remote.sha256, &token).await
-            else {
+            let Ok(bytes) = self.blob.get(&conflict.remote.sha256, &token).await else {
                 continue;
             };
             let env = MutationEnvelope {
@@ -867,10 +1113,7 @@ impl SessionInner {
                 continue;
             };
             let hash = sha256_bytes(&bytes);
-            if http_blob_put(&self.server_http_authority, &hash, &token, &bytes)
-                .await
-                .is_err()
-            {
+            if self.blob.put(&hash, &token, &bytes).await.is_err() {
                 continue;
             }
             let modified_time = fs::metadata(&abs)
@@ -905,7 +1148,7 @@ impl SessionInner {
 
 /// Executes the client side of the Ed25519 challenge-response handshake (`Hello` -> `Challenge` -> `AuthProof` -> `AuthOk`).
 async fn perform_client_handshake(
-    framed: &mut Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
+    transport: &mut ClientTransport,
     node_id: &str,
     signing_key: &SigningKey,
 ) -> Result<(String, Vec<FolderSummary>), SyncerError> {
@@ -914,20 +1157,13 @@ async fn perform_client_handshake(
         node_id: node_id.to_string(),
         verifying_key: signing_key.verifying_key().to_bytes(),
     };
-    let hello_bytes = encode_rkyv(&hello).map_err(SyncerError::Communication)?;
-    framed
-        .send(Bytes::copy_from_slice(&hello_bytes))
-        .await
-        .map_err(|e| SyncerError::Communication(format!("Failed to send Hello: {e}")))?;
+    transport.send_wire(&hello).await?;
 
-    let challenge_bytes = framed
-        .next()
-        .await
-        .ok_or_else(|| SyncerError::Communication("Broker closed before Challenge".into()))?
-        .map_err(|e| SyncerError::Communication(format!("Failed to read Challenge: {e}")))?;
-    let (nonce, server_timestamp) = match decode_rkyv::<WireFrame>(&challenge_bytes)
-        .map_err(SyncerError::Communication)?
-    {
+    let challenge = transport
+        .recv_wire()
+        .await?
+        .ok_or_else(|| SyncerError::Communication("Broker closed before Challenge".into()))?;
+    let (nonce, server_timestamp) = match challenge {
         WireFrame::Challenge {
             nonce,
             server_timestamp,
@@ -947,18 +1183,13 @@ async fn perform_client_handshake(
     let proof = WireFrame::AuthProof {
         signature: sig.to_bytes(),
     };
-    let proof_bytes = encode_rkyv(&proof).map_err(SyncerError::Communication)?;
-    framed
-        .send(Bytes::copy_from_slice(&proof_bytes))
-        .await
-        .map_err(|e| SyncerError::Communication(format!("Failed to send AuthProof: {e}")))?;
+    transport.send_wire(&proof).await?;
 
-    let auth_bytes = framed
-        .next()
-        .await
-        .ok_or_else(|| SyncerError::Communication("Broker closed before AuthOk".into()))?
-        .map_err(|e| SyncerError::Communication(format!("Failed to read AuthOk: {e}")))?;
-    match decode_rkyv::<WireFrame>(&auth_bytes).map_err(SyncerError::Communication)? {
+    let auth = transport
+        .recv_wire()
+        .await?
+        .ok_or_else(|| SyncerError::Communication("Broker closed before AuthOk".into()))?;
+    match auth {
         WireFrame::AuthOk {
             session_token,
             active_folders,
@@ -1092,16 +1323,14 @@ pub async fn fetch_protocol_port(authority: &str) -> Result<u16, SyncerError> {
     })
 }
 
-/// Uploads raw bytes to `PUT /blobs/{hash}` authenticated with a bearer session token.
-async fn http_blob_put(
+/// Sends `PUT /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS).
+async fn blob_put_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     authority: &str,
     hash: &str,
     bearer_token: &str,
     payload: &[u8],
 ) -> Result<(), SyncerError> {
-    let mut stream = TcpStream::connect(authority).await.map_err(|e| {
-        SyncerError::Communication(format!("Failed to connect for blob upload: {e}"))
-    })?;
     let header = format!(
         "PUT /blobs/{hash} HTTP/1.1\r\n\
          Host: {authority}\r\n\
@@ -1126,15 +1355,14 @@ async fn http_blob_put(
     }
 }
 
-/// Downloads bytes from `GET /blobs/{hash}` with bearer auth and verifies the returned SHA-256 digest.
-async fn http_blob_get(
+/// Sends `GET /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS)
+/// and verifies the returned bytes match the requested SHA-256 digest.
+async fn blob_get_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     authority: &str,
     hash: &str,
     bearer_token: &str,
 ) -> Result<Vec<u8>, SyncerError> {
-    let mut stream = TcpStream::connect(authority).await.map_err(|e| {
-        SyncerError::Communication(format!("Failed to connect for blob download: {e}"))
-    })?;
     let req = format!(
         "GET /blobs/{hash} HTTP/1.1\r\n\
          Host: {authority}\r\n\
