@@ -161,7 +161,7 @@ pub async fn build_server(
             }
         }
         (Some(_), None) | (None, Some(_)) => {
-            let msg = format!("Both server.tls_cert_path and server.tls_key_path must be set");
+            let msg = "Both server.tls_cert_path and server.tls_key_path must be set".to_string();
             eprintln!("{msg}");
             if let Some(tx) = ready {
                 let _ = tx.send(Err(msg));
