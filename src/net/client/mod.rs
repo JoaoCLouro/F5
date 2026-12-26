@@ -261,17 +261,19 @@ async fn try_attach_to_server(
         eprintln!("Failed to encode ClientRegistration for {target}");
         return;
     };
+    let err_log = format!("/tmp/f5_attach_err_{server_port}.log");
     match tokio::time::timeout(Duration::from_secs(2), post_rkyv_http(&target, &payload)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             let msg = format!("Failed to attach client to server {target}: {e}\n");
             eprint!("{msg}");
-            let _ = std::fs::write("/tmp/f5_attach_err.log", msg);
+            let _ = std::fs::write(&err_log, msg);
         }
         Err(_) => {
             let msg = format!("Timed out attaching client to server {target}\n");
             eprint!("{msg}");
-            let _ = std::fs::write("/tmp/f5_attach_err.log", msg);
+            let _ = std::fs::write(&err_log, msg);
         }
     }
+
 }

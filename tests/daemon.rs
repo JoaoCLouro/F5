@@ -1189,9 +1189,11 @@ async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch()
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     if status != 200 {
-        let log = std::fs::read_to_string("/tmp/f5_attach_err.log").unwrap_or_default();
+        let log = std::fs::read_to_string(format!("/tmp/f5_attach_err_{server_port}.log"))
+            .unwrap_or_else(|_| "<no error logged>".to_string());
         panic!("GET {server_addr}{client_path} returned {status}; attach_err={log:?}");
     }
+
     assert_eq!(status, 200);
 
     let net_1 = f5::protocol::decode_rkyv::<NetInfo>(&body).unwrap();
