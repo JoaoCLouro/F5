@@ -84,6 +84,10 @@ impl Node {
         )
         .unwrap();
         run_f5(rt.path(), &["init", "--config-path", cfg.to_str().unwrap()]);
+        let addr = format!("127.0.0.1:{port}");
+        wait_until("server TCP listener ready", || {
+            std::net::TcpStream::connect(&addr).is_ok()
+        });
         (
             Self {
                 rt,
