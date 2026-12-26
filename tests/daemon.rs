@@ -42,7 +42,13 @@ struct Harness {
 }
 
 fn spawn_daemon(sock: PathBuf, lock: PathBuf) -> JoinHandle<bool> {
-    std::thread::spawn(move || daemon::run(&sock, &lock).is_ok())
+    std::thread::spawn(move || match daemon::run(&sock, &lock) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("daemon exited with error: {e:?}");
+            false
+        }
+    })
 }
 
 fn wait_for_socket(sock: &PathBuf) {
@@ -139,11 +145,11 @@ fn init_server(path: &str) -> ControlRequest {
     init_with_type(path, Some("server"))
 }
 
-fn watch(source: &Path, destination: &Path) -> ControlRequest {
+fn watch(source: &Path, destination: &Path, config_path: &str) -> ControlRequest {
     ControlRequest::Watch {
         source: source.to_string_lossy().into_owned(),
         destination: destination.to_string_lossy().into_owned(),
-        config_path: "/tmp/f5.toml".to_string(),
+        config_path: config_path.to_string(),
         debounce_ms: 50,
     }
 }
@@ -181,7 +187,8 @@ async fn server_mode_rejects_watch_and_targeted_stop_but_allows_full_stop() {
     let dst = tempfile::tempdir().unwrap();
 
     // Watch is forbidden in server mode
-    let watch_err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    let watch_err =
+        err_msg(request(&mut c, &watch(src.path(), dst.path(), &h.cfg("f5.toml"))).await);
     assert!(
         watch_err.contains("Server mode only supports `init` and `stop`"),
         "got: {watch_err}"
@@ -308,9 +315,9 @@ async fn targeted_stop_keeps_daemon_alive() {
     let dst_b = tempfile::tempdir().unwrap();
 
     // Start two real watchers (DirectoryWatcher requires existing paths)
-    let w1 = ok_msg(request(&mut c, &watch(src_a.path(), dst_a.path())).await);
+    let w1 = ok_msg(request(&mut c, &watch(src_a.path(), dst_a.path(), &h.cfg("f5.toml"))).await);
     assert!(w1.starts_with("Watching "), "got: {w1}");
-    ok_msg(request(&mut c, &watch(src_b.path(), dst_b.path())).await);
+    ok_msg(request(&mut c, &watch(src_b.path(), dst_b.path(), &h.cfg("f5.toml"))).await);
 
     // Stop only watcher A
     let stop_a = ControlRequest::Stop {
@@ -523,8 +530,14 @@ fn unbindable_socket_path_returns_error_and_releases_lock() {
     assert!(handle.join().unwrap());
 }
 
+async fn settle_watcher() {
+    if cfg!(target_os = "macos") {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 async fn wait_until_async(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if cond() {
             return;
@@ -609,9 +622,9 @@ async fn duplicate_watch_returns_error() {
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
 
-    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    ok_msg(request(&mut c, &watch(src.path(), dst.path(), &h.cfg("f5.toml"))).await);
 
-    let err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    let err = err_msg(request(&mut c, &watch(src.path(), dst.path(), &h.cfg("f5.toml"))).await);
     assert!(err.contains("Already watching"), "got: {err}");
 
     drop(c);
@@ -627,7 +640,7 @@ async fn watch_nonexistent_source_returns_error() {
     let missing_src = base.path().join("does-not-exist");
     let dst = tempfile::tempdir().unwrap();
 
-    let err = err_msg(request(&mut c, &watch(&missing_src, dst.path())).await);
+    let err = err_msg(request(&mut c, &watch(&missing_src, dst.path(), &h.cfg("f5.toml"))).await);
     assert!(err.contains("Failed to watch"), "got: {err}");
 
     drop(c);
@@ -641,14 +654,17 @@ async fn local_watch_mirrors_create_edit_and_delete() {
 
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
+    let src_path = std::fs::canonicalize(src.path()).unwrap();
+    let dst_path = std::fs::canonicalize(dst.path()).unwrap();
 
-    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    ok_msg(request(&mut c, &watch(&src_path, &dst_path, &h.cfg("f5.toml"))).await);
+    settle_watcher().await;
 
     // 1. Create a nested file in `src` and verify it mirrors to `dst` + `.syncer_state`
-    let sub_dir = src.path().join("nested");
+    let sub_dir = src_path.join("nested");
     std::fs::create_dir_all(&sub_dir).unwrap();
     let src_file = sub_dir.join("hello.txt");
-    let dst_file = dst.path().join("nested").join("hello.txt");
+    let dst_file = dst_path.join("nested").join("hello.txt");
 
     std::fs::write(&src_file, "line 1\nline 2\n").unwrap();
     wait_until_async("initial file mirror", || {
@@ -656,7 +672,7 @@ async fn local_watch_mirrors_create_edit_and_delete() {
     })
     .await;
     assert!(
-        src.path().join(".syncer_state").exists(),
+        src_path.join(".syncer_state").exists(),
         "sled state database must be created in source root"
     );
 
@@ -743,19 +759,21 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
     let mut c = h.client().await;
 
     let src = tempfile::tempdir().unwrap();
+    let src_path = std::fs::canonicalize(src.path()).unwrap();
     let watch_req = ControlRequest::Watch {
-        source: src.path().to_string_lossy().into_owned(),
+        source: src_path.to_string_lossy().into_owned(),
         destination: format!("http://{peer_addr}/load"),
-        config_path: "/tmp/f5.toml".to_string(),
+        config_path: h.cfg("f5.toml"),
         debounce_ms: 40,
     };
     ok_msg(request(&mut c, &watch_req).await);
+    settle_watcher().await;
 
     // 1. Create file -> peer receives Insert actions
-    let file = src.path().join("notes.txt");
+    let file = src_path.join("notes.txt");
     std::fs::write(&file, "alpha\nbeta\n").unwrap();
 
-    let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("timed out waiting for initial HTTP delta")
         .expect("peer channel closed");
@@ -767,7 +785,7 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
     // 2. Edit line 2 -> peer receives a single Replace action
     std::fs::write(&file, "alpha\ngamma\n").unwrap();
 
-    let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+    let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("timed out waiting for edit HTTP delta")
         .expect("peer channel closed");
@@ -876,7 +894,8 @@ async fn server_init_starts_http_listener_and_registers_user_pairs() {
     // Verify `watch` is blocked while initialized as a server
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
-    let watch_err = err_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    let watch_err =
+        err_msg(request(&mut c, &watch(src.path(), dst.path(), &h.cfg("f5.toml"))).await);
     assert!(
         watch_err.contains("Server mode only supports `init` and `stop`"),
         "got: {watch_err}"
@@ -909,11 +928,14 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
 
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
-    ok_msg(request(&mut c, &watch(src.path(), dst.path())).await);
+    let src_path = std::fs::canonicalize(src.path()).unwrap();
+    let dst_path = std::fs::canonicalize(dst.path()).unwrap();
+    ok_msg(request(&mut c, &watch(&src_path, &dst_path, &h.cfg("f5.toml"))).await);
+    settle_watcher().await;
 
-    std::fs::write(src.path().join("before.txt"), "synced\n").unwrap();
+    std::fs::write(src_path.join("before.txt"), "synced\n").unwrap();
     wait_until_async("initial client watch sync", || {
-        dst.path().join("before.txt").exists()
+        dst_path.join("before.txt").exists()
     })
     .await;
 
@@ -938,10 +960,10 @@ async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers(
         "previous client HTTP server must be aborted on re-init"
     );
 
-    std::fs::write(src.path().join("after.txt"), "should not sync\n").unwrap();
+    std::fs::write(src_path.join("after.txt"), "should not sync\n").unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        !dst.path().join("after.txt").exists(),
+        !dst_path.join("after.txt").exists(),
         "watchers must be cleared when switching to server mode"
     );
 
@@ -1027,30 +1049,33 @@ async fn watch_respects_toml_ignore_patterns() {
 
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
+    let src_path = std::fs::canonicalize(src.path()).unwrap();
+    let dst_path = std::fs::canonicalize(dst.path()).unwrap();
     let cfg_dir = tempfile::tempdir().unwrap();
     let cfg_path = cfg_dir.path().join("f5.toml");
     std::fs::write(&cfg_path, "ignore_patterns = [\".tmp\", \"ignored_dir\"]\n").unwrap();
 
     let watch_req = ControlRequest::Watch {
-        source: src.path().to_string_lossy().into_owned(),
-        destination: dst.path().to_string_lossy().into_owned(),
+        source: src_path.to_string_lossy().into_owned(),
+        destination: dst_path.to_string_lossy().into_owned(),
         config_path: cfg_path.to_string_lossy().into_owned(),
         debounce_ms: 40,
     };
     ok_msg(request(&mut c, &watch_req).await);
+    settle_watcher().await;
 
-    std::fs::create_dir_all(src.path().join("ignored_dir")).unwrap();
-    std::fs::write(src.path().join("ignored_dir/skip.txt"), "skip\n").unwrap();
-    std::fs::write(src.path().join("scratch.tmp"), "skip\n").unwrap();
-    std::fs::write(src.path().join("sync.txt"), "keep\n").unwrap();
+    std::fs::create_dir_all(src_path.join("ignored_dir")).unwrap();
+    std::fs::write(src_path.join("ignored_dir/skip.txt"), "skip\n").unwrap();
+    std::fs::write(src_path.join("scratch.tmp"), "skip\n").unwrap();
+    std::fs::write(src_path.join("sync.txt"), "keep\n").unwrap();
 
     wait_until_async("non-ignored file mirror", || {
-        dst.path().join("sync.txt").exists()
+        dst_path.join("sync.txt").exists()
     })
     .await;
 
-    assert!(!dst.path().join("scratch.tmp").exists());
-    assert!(!dst.path().join("ignored_dir/skip.txt").exists());
+    assert!(!dst_path.join("scratch.tmp").exists());
+    assert!(!dst_path.join("ignored_dir/skip.txt").exists());
 
     drop(c);
     assert!(h.shutdown().await);
