@@ -126,8 +126,14 @@ mod tests {
 
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            // Read the whole request: closing with unread bytes resets the connection.
+            let mut request = Vec::new();
             let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf).await;
+            while !request.ends_with(b"bad") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "client closed before sending the body");
+                request.extend_from_slice(&buf[..n]);
+            }
             let _ = stream
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
