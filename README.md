@@ -33,20 +33,43 @@ cargo build --release
 
 The compiled binary will be at `target/release/f5`.
 
-### Running with `install.sh` (Linux)
+### Installing with `install.sh` (Linux)
 
-The repo also includes an [install.sh](./install.sh) helper if you want systemd to manage the background process for your user account:
+If you want `f5` installed into `~/.local/bin` with a starter config and an optional systemd user service (`f5.service`):
 
 ```bash
-chmod +x install.sh
-./install.sh
+chmod +x install.sh uninstall.sh scripts/*.sh
+./install.sh                  # Client setup + systemd user service
+./install.sh --role server    # Server setup with TLS cert/key paths prefilled
+./install.sh --no-systemd     # Binary + starter config only
 ```
 
+*(Pass `--skip-build` if you already ran `cargo build --release`.)*
+
+When systemd is enabled, manage the service with `f5.service`:
+
 ```bash
-systemctl --user status file-syncer
-systemctl --user stop file-syncer
-systemctl --user start file-syncer
-journalctl --user -u file-syncer -f
+systemctl --user status f5.service
+systemctl --user stop f5.service
+systemctl --user start f5.service
+journalctl --user -u f5.service -f
+```
+
+### Uninstalling with `uninstall.sh`
+
+```bash
+./uninstall.sh          # Stops daemon, removes f5.service and ~/.local/bin/f5 (keeps configs/keys)
+./uninstall.sh --purge  # Also deletes ~/.config/f5 (keys, certs, configs, local state)
+```
+
+### Convenience Launchers (`scripts/`)
+
+If you prefer not to type `--type` and `--config-path` every time, two small wrappers are included:
+
+```bash
+./scripts/run-server.sh                  # Uses ~/.config/f5/server.toml (creates starter TLS config if missing)
+./scripts/run-client.sh                  # Uses ~/.config/f5/client.toml and prints `f5 status`
+./scripts/run-client.sh ./my-client.toml # Or pass a custom config path
 ```
 
 ---
