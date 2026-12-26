@@ -315,9 +315,21 @@ async fn targeted_stop_keeps_daemon_alive() {
     let dst_b = tempfile::tempdir().unwrap();
 
     // Start two real watchers (DirectoryWatcher requires existing paths)
-    let w1 = ok_msg(request(&mut c, &watch(src_a.path(), dst_a.path(), &h.cfg("f5.toml"))).await);
+    let w1 = ok_msg(
+        request(
+            &mut c,
+            &watch(src_a.path(), dst_a.path(), &h.cfg("f5.toml")),
+        )
+        .await,
+    );
     assert!(w1.starts_with("Watching "), "got: {w1}");
-    ok_msg(request(&mut c, &watch(src_b.path(), dst_b.path(), &h.cfg("f5.toml"))).await);
+    ok_msg(
+        request(
+            &mut c,
+            &watch(src_b.path(), dst_b.path(), &h.cfg("f5.toml")),
+        )
+        .await,
+    );
 
     // Stop only watcher A
     let stop_a = ControlRequest::Stop {
