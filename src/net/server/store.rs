@@ -1095,6 +1095,9 @@ impl BrokerStore {
     /// Validates and atomically stores one fixed-size chunk of a pending upload.
     /// Re-uploading an identical chunk is a no-op (idempotent/resumable).
     pub fn store_chunk(&self, hash: &str, index: usize, bytes: &[u8]) -> Result<(), SyncerError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+        }
         let manifest = self
             .chunk_manifest(hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
