@@ -286,10 +286,7 @@ mod tests {
         let http_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_l.local_addr().unwrap().to_string();
         let state = ServerState {
-            users: Arc::new(dashmap::DashMap::new()),
-            clients: Arc::new(dashmap::DashMap::new()),
             broker: Arc::clone(&store),
-            protocol_port: proto_port,
         };
         let app = setup_routes_with_state(state);
         let b = tokio::spawn(serve_broker(proto_l, store));

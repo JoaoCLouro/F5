@@ -8,10 +8,11 @@
 use crate::config::identity::client_id_hex;
 use crate::net::server::store::{BrokerStore, now_secs};
 use crate::protocol::wire::{
+    MAX_WIRE_FRAME_LEN,
     PROTOCOL_VERSION, PendingPairNotice, ProtocolErrorCode, WireFrame, auth_signing_message,
     wire_codec,
 };
-use crate::protocol::{decode_rkyv, encode_rkyv};
+use crate::protocol::{decode_wire_rkyv, encode_wire_rkyv};
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -64,8 +65,8 @@ pub async fn handle_ws_connection(ws: WebSocket, store: Arc<BrokerStore>) {
 
 /// Serializes and sends a single `WireFrame` over TCP or binary WebSocket framing.
 async fn send_frame(conn: &mut FrameConn, frame: &WireFrame) -> Result<(), String> {
-    let encoded = encode_rkyv(frame)?;
-    let bytes = Bytes::copy_from_slice(&encoded);
+    let encoded = encode_wire_rkyv(frame)?;
+    let bytes = Bytes::from(encoded);
     match conn {
         FrameConn::Tcp(framed) => framed
             .send(bytes)
@@ -84,14 +85,14 @@ async fn recv_frame(conn: &mut FrameConn) -> Result<Option<WireFrame>, String> {
     match conn {
         FrameConn::Tcp(framed) => match framed.next().await {
             None => Ok(None),
-            Some(Ok(bytes)) => decode_rkyv::<WireFrame>(&bytes).map(Some),
+            Some(Ok(bytes)) => decode_wire_rkyv::<WireFrame>(&bytes, MAX_WIRE_FRAME_LEN).map(Some),
             Some(Err(e)) => Err(format!("Transport framing error: {e}")),
         },
         FrameConn::Ws(ws) => loop {
             match ws.recv().await {
                 None => return Ok(None),
                 Some(Ok(WsMessage::Binary(bytes))) => {
-                    return decode_rkyv::<WireFrame>(&bytes).map(Some);
+                    return decode_wire_rkyv::<WireFrame>(&bytes, MAX_WIRE_FRAME_LEN).map(Some);
                 }
                 Some(Ok(WsMessage::Ping(payload))) => {
                     let _ = ws.send(WsMessage::Pong(payload)).await;

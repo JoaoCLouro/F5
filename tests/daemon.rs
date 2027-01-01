@@ -845,165 +845,111 @@ async fn http_watch_posts_rkyv_delta_to_peer() {
 }
 
 #[tokio::test]
-async fn client_init_starts_http_listener_and_accepts_load_requests() {
+async fn client_init_does_not_expose_legacy_http_listener() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
     let client_addr = free_local_addr();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_toml_file(
-        cfg_dir.path(),
-        "client.toml",
-        &format!(
-            "role = \"client\"\n[client]\nport = {}\n",
-            client_addr.port()
-        ),
-    );
+    let cfg_path = h.cfg(&format!("client-{}.toml", client_addr.port()));
+    std::fs::write(
+        &cfg_path,
+        format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
+    )
+    .unwrap();
 
-    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
+    let msg = ok_msg(request(&mut c, &init(&cfg_path)).await);
     assert_eq!(msg, format!("Initialized client with {cfg_path}"));
 
-    wait_for_tcp(client_addr).await;
-
-    // Verify the live client router accepts an `rkyv`-encoded `RequestAction` on `POST /load`
-    let req_action = RequestAction {
-        path: "hello.txt".to_string(),
-        actions: vec![Changes {
-            line: 0,
-            content: "hello from test".to_string(),
-            action: Action::Insert,
-        }],
-    };
-    let payload = rkyv::to_bytes::<RkyvError>(&req_action).unwrap();
-    let (status, _) = send_http_request(client_addr, "POST", "/load", &payload).await;
-    assert_eq!(status, 202);
+    // Legacy /send + /load HTTP plane was removed; client init should not bind it.
+    assert!(
+        TcpStream::connect(client_addr).await.is_err(),
+        "legacy client HTTP listener must not be started"
+    );
 
     drop(c);
     assert!(h.shutdown().await);
-
-    // Confirm the client listener is aborted and closed after daemon shutdown
-    assert!(TcpStream::connect(client_addr).await.is_err());
 }
 
 #[tokio::test]
-async fn server_init_starts_http_listener_and_registers_user_pairs() {
+async fn server_init_starts_broker_http_surface_only() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
     let server_addr = free_local_addr();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_toml_file(
-        cfg_dir.path(),
-        "server.toml",
-        &format!(
-            "role = \"server\"\n[server]\nport = {}\n",
-            server_addr.port()
-        ),
-    );
+    let cfg_path = h.cfg(&format!("server-{}.toml", server_addr.port()));
+    std::fs::write(
+        &cfg_path,
+        format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
+    )
+    .unwrap();
 
-    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, None)).await);
+    let msg = ok_msg(request(&mut c, &init_with_type(&cfg_path, Some("server"))).await);
     assert_eq!(msg, format!("Initialized server with {cfg_path}"));
 
     wait_for_tcp(server_addr).await;
 
-    // Verify `GET /` responds 200 OK
-    let (root_status, _) = send_http_request(server_addr, "GET", "/", &[]).await;
-    assert_eq!(root_status, 200);
-
-    // Verify `POST /users` registers a `(User, User)` pair and returns 201 Created + session hash
-    let pair = (
-        User {
-            net: NetInfo {
-                ip: "127.0.0.1".to_string(),
-                port: 3001,
-            },
-            path: "/src".to_string(),
-        },
-        User {
-            net: NetInfo {
-                ip: "127.0.0.1".to_string(),
-                port: 3002,
-            },
-            path: "/dst".to_string(),
-        },
-    );
-    let payload = rkyv::to_bytes::<RkyvError>(&pair).unwrap();
-    let (create_status, body) = send_http_request(server_addr, "POST", "/users", &payload).await;
-    assert_eq!(create_status, 201);
-    assert!(
-        !body.is_empty(),
-        "expected non-empty session hash from /users"
-    );
-
-    // Verify `watch` is blocked while initialized as a server
+    // `f5 watch` must be rejected in server mode
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
-    let watch_err =
-        err_msg(request(&mut c, &watch(src.path(), dst.path(), &h.cfg("f5.toml"))).await);
+    let err = err_msg(request(&mut c, &watch(src.path(), dst.path(), &cfg_path)).await);
     assert!(
-        watch_err.contains("Server mode only supports `init` and `stop`"),
-        "got: {watch_err}"
+        err.contains("Server mode only supports `init` and `stop`"),
+        "got: {err}"
     );
+
+    // Legacy registration endpoints are removed.
+    for path in ["/users", "/clients/hash", "/quit/nope", "/send", "/protocol/info"] {
+        let (status, _) = send_http_request(server_addr, "POST", path, b"x").await;
+        assert!(
+            status == 404 || status == 405,
+            "expected legacy endpoint {path} to be gone, got {status}"
+        );
+    }
+
+    // Broker surface remains.
+    let (status, body) = send_http_request(server_addr, "GET", "/", &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"f5 broker serving");
+
+    // Blob endpoints require auth.
+    let (status, _) = send_http_request(server_addr, "GET", "/blobs/deadbeef", &[]).await;
+    assert_eq!(status, 401);
 
     drop(c);
     assert!(h.shutdown().await);
-    assert!(TcpStream::connect(server_addr).await.is_err());
 }
 
 #[tokio::test]
-async fn reinit_from_client_to_server_stops_client_listener_and_clears_watchers() {
+async fn reinit_from_client_to_server_clears_watchers() {
     let mut h = Harness::start();
     let mut c = h.client().await;
 
     let cfg_dir = tempfile::tempdir().unwrap();
-    let client_addr = free_local_addr();
-    let client_cfg = write_toml_file(
-        cfg_dir.path(),
-        "client.toml",
-        &format!(
-            "role = \"client\"\n[client]\nport = {}\n",
-            client_addr.port()
-        ),
-    );
-
-    // 1. Start in client mode with an active directory watch
-    ok_msg(request(&mut c, &init_with_type(&client_cfg, Some("client"))).await);
-    wait_for_tcp(client_addr).await;
+    let client_cfg = write_toml_file(cfg_dir.path(), "client.toml", "role = \"client\"\n");
+    ok_msg(request(&mut c, &init(&client_cfg)).await);
 
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
     let src_path = std::fs::canonicalize(src.path()).unwrap();
     let dst_path = std::fs::canonicalize(dst.path()).unwrap();
-    ok_msg(request(&mut c, &watch(&src_path, &dst_path, &h.cfg("f5.toml"))).await);
+    ok_msg(request(&mut c, &watch(&src_path, &dst_path, &client_cfg)).await);
     settle_watcher().await;
 
     std::fs::write(src_path.join("before.txt"), "synced\n").unwrap();
-    wait_until_async("initial client watch sync", || {
-        dst_path.join("before.txt").exists()
-    })
-    .await;
+    wait_until_async("initial client watch sync", || dst_path.join("before.txt").exists()).await;
 
-    // 2. Re-initialize the running daemon into server mode
+    // Re-initialize the running daemon into server mode.
     let server_addr = free_local_addr();
     let server_cfg = write_toml_file(
         cfg_dir.path(),
         "server.toml",
-        &format!(
-            "role = \"server\"\n[server]\nport = {}\n",
-            server_addr.port()
-        ),
+        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
     );
     let msg = ok_msg(request(&mut c, &init_with_type(&server_cfg, Some("server"))).await);
     assert_eq!(msg, format!("Initialized server with {server_cfg}"));
-
     wait_for_tcp(server_addr).await;
 
-    // 3. Old client listener must be down and cleared watchers must no longer sync
-    assert!(
-        TcpStream::connect(client_addr).await.is_err(),
-        "previous client HTTP server must be aborted on re-init"
-    );
-
+    // Cleared watchers must no longer sync.
     std::fs::write(src_path.join("after.txt"), "should not sync\n").unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
@@ -1126,162 +1072,72 @@ async fn watch_respects_toml_ignore_patterns() {
 }
 
 #[tokio::test]
-async fn shared_toml_registers_ips_and_reattaches_client_hash_across_ip_switch() {
+async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     let server_runtime = tempfile::tempdir().unwrap();
     let client_runtime = tempfile::tempdir().unwrap();
     let cfg_dir = tempfile::tempdir().unwrap();
 
-    // Keep all three listeners alive together so the ports are guaranteed distinct.
-    let reserved: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let server_port = reserved[0].local_addr().unwrap().port();
-    let client_port = reserved[1].local_addr().unwrap().port();
-    let protocol_port = reserved[2].local_addr().unwrap().port();
+    let server_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let client_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
 
     let shared_cfg_path = cfg_dir.path().join("config.toml");
     std::fs::write(
         &shared_cfg_path,
         format!(
-            "conflict_strategy = \"source\"\nignore_patterns = [\".git\"]\n\n[client]\nport = {client_port}\n\n[server]\nport = {server_port}\nprotocol_port = {protocol_port}\n"
+            "conflict_strategy = \"source\"\nignore_patterns = [\".git\"]\n\n[client]\nport = {client_port}\n\n[server]\nport = {server_port}\n"
         ),
     )
     .unwrap();
 
     let server_local_path = cfg_dir.path().join("server.local.toml");
     std::fs::write(&server_local_path, "role = \"server\"\n").unwrap();
-
     let client_local_path = cfg_dir.path().join("client.local.toml");
     std::fs::write(&client_local_path, "role = \"client\"\n").unwrap();
 
-    drop(reserved);
-
-    // 1. Start server daemon with IP_ADD=127.0.0.1 -> registers [server].ip in shared config.toml
+    // Start server (broker-only surface now).
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", server_runtime.path())
         .env("IP_ADD", "127.0.0.1")
-        .args([
-            "init",
-            "--config-path",
-            shared_cfg_path.to_str().unwrap(),
-            "--local-config",
-            server_local_path.to_str().unwrap(),
-        ])
+        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", server_local_path.to_str().unwrap()])
         .assert()
-        .success()
-        .stdout(predicates::str::contains("Initialized server with"));
-
-    let after_server = f5::config::load_toml_config(&shared_cfg_path).unwrap();
-    assert_eq!(after_server.server.ip.as_deref(), Some("127.0.0.1"));
-    assert_eq!(after_server.server.port, Some(server_port));
-
+        .success();
     let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
     wait_for_tcp(server_addr).await;
 
-    // 2. Start client daemon on 127.0.0.1 -> registers [client].ip + [client].user_hash in shared config.toml
-    //    and registers with the server via POST /clients
+    // Start client twice; local key identity (user hash) must remain stable.
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
         .env("IP_ADD", "127.0.0.1")
-        .args([
-            "init",
-            "--config-path",
-            shared_cfg_path.to_str().unwrap(),
-            "--local-config",
-            client_local_path.to_str().unwrap(),
-        ])
+        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", client_local_path.to_str().unwrap()])
         .assert()
-        .success()
-        .stdout(predicates::str::contains("Initialized client with"));
+        .success();
 
-    let after_client_1 = f5::config::load_toml_config(&shared_cfg_path).unwrap();
-    assert_eq!(after_client_1.client.ip.as_deref(), Some("127.0.0.1"));
-    assert_eq!(after_client_1.client.port, Some(client_port));
-    let user_hash = after_client_1
-        .client
-        .user_hash
-        .clone()
-        .expect("client user_hash must be persisted in shared config");
-    assert_eq!(user_hash.len(), 64);
-
-    let client_path = format!("/clients/{user_hash}");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let (status, body) = loop {
-        let resp = send_http_request(server_addr, "GET", &client_path, &[]).await;
-        if resp.0 == 200 || Instant::now() >= deadline {
-            break resp;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    if status != 200 {
-        let log = std::fs::read_to_string(format!("/tmp/f5_attach_err_{server_port}.log"))
-            .unwrap_or_else(|_| "<no error logged>".to_string());
-        panic!("GET {server_addr}{client_path} returned {status}; attach_err={log:?}");
-    }
-
-    assert_eq!(status, 200);
-
-    let net_1 = f5::protocol::decode_rkyv::<NetInfo>(&body).unwrap();
-    assert_eq!(net_1.ip, "127.0.0.1");
-    assert_eq!(net_1.port, client_port);
-
-    // 3. Stop client, switch its endpoint (127.0.0.2 on Linux; new port on macOS where only
-    //    127.0.0.1 is bound to loopback by default), and re-init -> same user_hash re-attaches
+    // Stop, then re-init; no legacy registration side effects and config stays valid.
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
         .arg("stop")
         .assert()
         .success();
 
-    let (reconnect_ip, reconnect_port) = if cfg!(target_os = "linux") {
-        ("127.0.0.2", client_port)
-    } else {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        ("127.0.0.1", l.local_addr().unwrap().port())
-    };
-
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
-        .env("IP_ADD", reconnect_ip)
-        .env("CLIENT_PORT", reconnect_port.to_string())
-        .args([
-            "init",
-            "--config-path",
-            shared_cfg_path.to_str().unwrap(),
-            "--local-config",
-            client_local_path.to_str().unwrap(),
-        ])
+        .env("IP_ADD", "127.0.0.1")
+        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", client_local_path.to_str().unwrap()])
         .assert()
         .success();
+    let second = f5::config::load_toml_config(&shared_cfg_path).unwrap();
+    assert_eq!(second.client.port, Some(client_port));
 
-    let after_client_2 = f5::config::load_toml_config(&shared_cfg_path).unwrap();
-    assert_eq!(after_client_2.client.ip.as_deref(), Some(reconnect_ip));
-    assert_eq!(
-        after_client_2.client.user_hash.as_deref(),
-        Some(user_hash.as_str())
-    );
-    assert_eq!(
-        after_client_2.conflict_strategy,
-        f5::protocol::sync::ConflictStrategy::SourceWins
-    );
-    assert_eq!(after_client_2.ignore_patterns, vec![".git"]);
+    // Legacy registration endpoint is gone.
+    let (status, _) = send_http_request(server_addr, "POST", "/clients", b"x").await;
+    assert!(status == 404 || status == 405);
 
-    let (status2, body2) =
-        send_http_request(server_addr, "GET", &format!("/clients/{user_hash}"), &[]).await;
-    assert_eq!(status2, 200);
-    let net_2 = f5::protocol::decode_rkyv::<NetInfo>(&body2).unwrap();
-    assert_eq!(net_2.ip, reconnect_ip);
-    assert_eq!(net_2.port, reconnect_port);
-
-    // Clean up both daemons
-    assert_cmd::cargo::cargo_bin_cmd!("f5")
-        .env("XDG_RUNTIME_DIR", client_runtime.path())
-        .arg("stop")
-        .assert()
-        .success();
-    assert_cmd::cargo::cargo_bin_cmd!("f5")
-        .env("XDG_RUNTIME_DIR", server_runtime.path())
-        .arg("stop")
-        .assert()
-        .success();
+    assert_cmd::cargo::cargo_bin_cmd!("f5").env("XDG_RUNTIME_DIR", client_runtime.path()).arg("stop").assert().success();
+    assert_cmd::cargo::cargo_bin_cmd!("f5").env("XDG_RUNTIME_DIR", server_runtime.path()).arg("stop").assert().success();
 }

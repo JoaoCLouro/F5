@@ -6,6 +6,8 @@ use tokio::net::TcpStream;
 /// Delivers serialized `RequestAction` bytes to a peer HTTP endpoint (`POST /load`
 /// by default, or an explicit path such as `http://host:port/send`), or mirrors
 /// locally when `destination` is a filesystem path.
+///
+/// HTTP payloads are sent as compressed wire-encoded rkyv bytes when beneficial.
 pub async fn send_to_destination(
     destination: &str,
     abs_source: &Path,
