@@ -425,8 +425,10 @@ async fn pause_resume_and_unpair_lifecycle() {
 async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames() {
     use bytes::Bytes;
     use f5::config::identity::client_id_hex;
-    use f5::protocol::wire::{PROTOCOL_VERSION, ProtocolErrorCode, WireFrame, wire_codec};
-    use f5::protocol::{decode_rkyv, encode_rkyv};
+    use f5::protocol::wire::{
+        MAX_WIRE_FRAME_LEN, PROTOCOL_VERSION, ProtocolErrorCode, WireFrame, wire_codec,
+    };
+    use f5::protocol::{decode_wire_rkyv, encode_wire_rkyv};
     use futures::{SinkExt, StreamExt};
     use tokio_util::codec::Framed;
 
@@ -439,15 +441,15 @@ async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames
         f: &mut Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
         frame: &WireFrame,
     ) {
-        let b = encode_rkyv(frame).unwrap();
-        f.send(Bytes::copy_from_slice(&b)).await.unwrap();
+        let b = encode_wire_rkyv(frame).unwrap();
+        f.send(Bytes::from(b)).await.unwrap();
     }
 
     async fn recv_err(
         f: &mut Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
     ) -> ProtocolErrorCode {
         let bytes = f.next().await.expect("expected error frame").unwrap();
-        match decode_rkyv::<WireFrame>(&bytes).unwrap() {
+        match decode_wire_rkyv::<WireFrame>(&bytes, MAX_WIRE_FRAME_LEN).unwrap() {
             WireFrame::Error { code, .. } => code,
             other => panic!("expected WireFrame::Error, got {other:?}"),
         }
@@ -501,7 +503,7 @@ async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames
     .await;
     let challenge = c4.next().await.unwrap().unwrap();
     assert!(matches!(
-        decode_rkyv::<WireFrame>(&challenge).unwrap(),
+        decode_wire_rkyv::<WireFrame>(&challenge, MAX_WIRE_FRAME_LEN).unwrap(),
         WireFrame::Challenge { .. }
     ));
     send_w(
@@ -531,7 +533,7 @@ async fn handshake_rejects_bad_version_spoofed_node_id_bad_sig_and_unauth_frames
     )
     .await;
     let ch_bytes = c5.next().await.unwrap().unwrap();
-    let (nonce, ts) = match decode_rkyv::<WireFrame>(&ch_bytes).unwrap() {
+    let (nonce, ts) = match decode_wire_rkyv::<WireFrame>(&ch_bytes, MAX_WIRE_FRAME_LEN).unwrap() {
         WireFrame::Challenge {
             nonce,
             server_timestamp,
@@ -970,19 +972,11 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
     let hash = sha256_bytes(payload);
     let missing_hash = "0".repeat(64);
 
-    // /protocol/info returns the live broker port
-    let proto_port: u16 = broker
-        .proto_addr
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    // Legacy /protocol/info endpoint was removed with the old registration plane.
     assert_eq!(
         raw_http(&broker.http_addr, "GET", "/protocol/info", None, &[]).await,
-        200
+        404
     );
-    assert!(proto_port > 0);
 
     // Unauthenticated & bad token uploads rejected with 401
     assert_eq!(
