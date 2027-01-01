@@ -946,29 +946,27 @@ impl BrokerStore {
 
     /// Verifies SHA-256 and atomically stores content-addressed blob bytes on disk.
     pub fn store_blob(&self, expected_hash: &str, bytes: &[u8]) -> Result<(), SyncerError> {
-        if !is_valid_sha256_hex(expected_hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
+        let safe_hash = canonical_sha256_hex(expected_hash)?;
         if bytes.len() > MAX_BLOB_SIZE {
             return Err(SyncerError::ValidationError(
                 "Blob exceeds maximum size".into(),
             ));
         }
         let actual = sha256_bytes(bytes);
-        if actual != expected_hash {
+        if actual != safe_hash {
             return Err(SyncerError::HashError(format!(
-                "Blob hash mismatch: expected {expected_hash}, got {actual}"
+                "Blob hash mismatch: expected {safe_hash}, got {actual}"
             )));
         }
 
-        let target = self.blob_dir.join(expected_hash);
+        let target = self.blob_dir.join(&safe_hash);
         if target.exists() {
             return Ok(());
         }
         let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .blob_dir
-            .join(format!(".{expected_hash}.{}.{seq}.tmp", std::process::id()));
+            .join(format!(".{safe_hash}.{}.{seq}.tmp", std::process::id()));
         fs::write(&tmp, bytes)?;
         if let Err(e) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
@@ -979,10 +977,8 @@ impl BrokerStore {
 
     /// Reads a stored blob by its validated 64-char SHA-256 hex digest.
     pub fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
-        let target = self.blob_dir.join(hash);
+        let safe_hash = canonical_sha256_hex(hash)?;
+        let target = self.blob_dir.join(safe_hash);
         if !target.exists() {
             return Ok(None);
         }
@@ -991,15 +987,15 @@ impl BrokerStore {
 
     /// Returns `true` if `hash` is a valid SHA-256 hex string and exists in the blob store.
     pub fn has_blob(&self, hash: &str) -> bool {
-        is_valid_sha256_hex(hash) && self.blob_dir.join(hash).exists()
+        canonical_sha256_hex(hash)
+            .map(|safe_hash| self.blob_dir.join(safe_hash).exists())
+            .unwrap_or(false)
     }
 
     /// Returns the path and byte length of a published blob, or `None` if absent.
     pub fn blob_path(&self, hash: &str) -> Result<Option<(PathBuf, u64)>, SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
-        let target = self.blob_dir.join(hash);
+        let safe_hash = canonical_sha256_hex(hash)?;
+        let target = self.blob_dir.join(safe_hash);
         match fs::metadata(&target) {
             Ok(meta) if meta.is_file() => Ok(Some((target, meta.len()))),
             Ok(_) => Ok(None),
@@ -1015,16 +1011,17 @@ impl BrokerStore {
         hash: &str,
         manifest: &ChunkManifest,
     ) -> Result<(), SyncerError> {
-        validate_chunk_manifest(hash, manifest)?;
+        let safe_hash = canonical_sha256_hex(hash)?;
+        validate_chunk_manifest(&safe_hash, manifest)?;
         self.maybe_gc_pending_uploads()?;
-        if self.has_blob(hash) {
+        if self.has_blob(&safe_hash) {
             return Ok(());
         }
-        let path = self.manifest_path(hash);
-        if let Some(existing) = self.load_pending_manifest(hash)? {
+        let path = self.manifest_path(&safe_hash)?;
+        if let Some(existing) = self.load_pending_manifest(&safe_hash)? {
             if &existing != manifest {
                 return Err(SyncerError::ConflictError(format!(
-                    "Conflicting pending manifest for blob {hash}"
+                    "Conflicting pending manifest for blob {safe_hash}"
                 )));
             }
             return Ok(());
@@ -1036,18 +1033,16 @@ impl BrokerStore {
 
     /// Returns the chunk manifest for a pending or published blob, or `None` if unknown.
     pub fn chunk_manifest(&self, hash: &str) -> Result<Option<ChunkManifest>, SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
-        if let Some((path, size)) = self.blob_path(hash)? {
-            if let Some(manifest) = self.published_manifests.get(hash) {
+        let safe_hash = canonical_sha256_hex(hash)?;
+        if let Some((path, size)) = self.blob_path(&safe_hash)? {
+            if let Some(manifest) = self.published_manifests.get(&safe_hash) {
                 return Ok(Some(manifest.clone()));
             }
-            let manifest = manifest_from_blob(&path, hash, size)?;
-            self.cache_published_manifest(hash, manifest.clone());
+            let manifest = manifest_from_blob(&path, &safe_hash, size)?;
+            self.cache_published_manifest(&safe_hash, manifest.clone());
             return Ok(Some(manifest));
         }
-        self.load_pending_manifest(hash)
+        self.load_pending_manifest(&safe_hash)
     }
 
     /// Returns upload status, including the set of already-received chunk indices for resume.
@@ -1055,20 +1050,18 @@ impl BrokerStore {
         &self,
         hash: &str,
     ) -> Result<Option<ChunkUploadStatus>, SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
-        if self.has_blob(hash) {
+        let safe_hash = canonical_sha256_hex(hash)?;
+        if self.has_blob(&safe_hash) {
             return Ok(Some(ChunkUploadStatus {
                 complete: true,
                 manifest: None,
                 received: Vec::new(),
             }));
         }
-        let Some(manifest) = self.load_pending_manifest(hash)? else {
+        let Some(manifest) = self.load_pending_manifest(&safe_hash)? else {
             return Ok(None);
         };
-        let dir = self.pending_dir(hash);
+        let dir = self.pending_dir(&safe_hash)?;
         let mut received = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -1095,11 +1088,9 @@ impl BrokerStore {
     /// Validates and atomically stores one fixed-size chunk of a pending upload.
     /// Re-uploading an identical chunk is a no-op (idempotent/resumable).
     pub fn store_chunk(&self, hash: &str, index: usize, bytes: &[u8]) -> Result<(), SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
+        let safe_hash = canonical_sha256_hex(hash)?;
         let manifest = self
-            .chunk_manifest(hash)?
+            .chunk_manifest(&safe_hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
         let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
             SyncerError::ValidationError(format!("Chunk index {index} out of range"))
@@ -1111,21 +1102,23 @@ impl BrokerStore {
             )));
         }
         let expected_hash = &manifest.chunk_hashes[index];
-        let actual_hash = chunk_hash(hash, index, bytes);
+        let actual_hash = chunk_hash(&safe_hash, index, bytes);
         if actual_hash != *expected_hash {
             return Err(SyncerError::HashError(format!(
                 "Chunk {index} hash mismatch: expected {expected_hash}, got {actual_hash}"
             )));
         }
 
-        if self.has_blob(hash) {
+        if self.has_blob(&safe_hash) {
             return Ok(());
         }
-        let path = self.chunk_path(hash, index);
+        let path = self.chunk_path(&safe_hash, index)?;
         if path.exists() {
             // Verify the already-staged chunk; repair it atomically if it was corrupted.
             match fs::read(&path) {
-                Ok(staged) if chunk_hash(hash, index, &staged) == *expected_hash => return Ok(()),
+                Ok(staged) if chunk_hash(&safe_hash, index, &staged) == *expected_hash => {
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -1134,7 +1127,8 @@ impl BrokerStore {
 
     /// Reads and verifies a single chunk from a published or pending blob.
     pub fn read_chunk(&self, hash: &str, index: usize) -> Result<Option<Vec<u8>>, SyncerError> {
-        let manifest = self.chunk_manifest(hash)?.ok_or_else(|| {
+        let safe_hash = canonical_sha256_hex(hash)?;
+        let manifest = self.chunk_manifest(&safe_hash)?.ok_or_else(|| {
             SyncerError::ValidationError("Blob and chunk manifest not found".into())
         })?;
         let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
@@ -1142,7 +1136,7 @@ impl BrokerStore {
         })?;
         let expected_hash = &manifest.chunk_hashes[index];
 
-        let bytes = if let Some((path, _)) = self.blob_path(hash)? {
+        let bytes = if let Some((path, _)) = self.blob_path(&safe_hash)? {
             use std::io::Seek;
             let mut file = File::open(path)?;
             file.seek(std::io::SeekFrom::Start(
@@ -1152,7 +1146,7 @@ impl BrokerStore {
             file.read_exact(&mut buf)?;
             buf
         } else {
-            let path = self.chunk_path(hash, index);
+            let path = self.chunk_path(&safe_hash, index)?;
             match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1160,7 +1154,7 @@ impl BrokerStore {
             }
         };
 
-        let actual_hash = chunk_hash(hash, index, &bytes);
+        let actual_hash = chunk_hash(&safe_hash, index, &bytes);
         if actual_hash != *expected_hash {
             return Err(SyncerError::HashError(format!(
                 "Chunk {index} integrity check failed: expected {expected_hash}, got {actual_hash}"
@@ -1172,34 +1166,35 @@ impl BrokerStore {
     /// Streams all verified chunks into a temporary file, checks the whole-file SHA-256
     /// identity, and atomically publishes the blob. Cleans up the pending upload on success.
     pub fn complete_chunked_blob(&self, hash: &str) -> Result<(), SyncerError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
-        }
-        if self.has_blob(hash) {
+        let safe_hash = canonical_sha256_hex(hash)?;
+        if self.has_blob(&safe_hash) {
             return Ok(());
         }
         let manifest = self
-            .load_pending_manifest(hash)?
+            .load_pending_manifest(&safe_hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
         for index in 0..manifest.chunk_hashes.len() {
-            if !self.chunk_path(hash, index).exists() {
+            if !self.chunk_path(&safe_hash, index)?.exists() {
                 return Err(SyncerError::ConflictError(format!(
-                    "Chunked upload for {hash} is missing chunk {index}"
+                    "Chunked upload for {safe_hash} is missing chunk {index}"
                 )));
             }
         }
 
         let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .blob_dir
-            .join(format!(".{hash}.{}.{seq}.assemble.tmp", std::process::id()));
+        let tmp = self.blob_dir.join(format!(
+            ".{safe_hash}.{}.{seq}.assemble.tmp",
+            std::process::id()
+        ));
         let result = (|| -> Result<(), SyncerError> {
             let mut out = std::io::BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
             let mut hasher = sha2::Sha256::new();
             let mut read_buf = [0u8; 64 * 1024];
             for index in 0..manifest.chunk_hashes.len() {
-                let mut reader =
-                    BufReader::with_capacity(64 * 1024, File::open(self.chunk_path(hash, index))?);
+                let mut reader = BufReader::with_capacity(
+                    64 * 1024,
+                    File::open(self.chunk_path(&safe_hash, index)?)?,
+                );
                 loop {
                     let n = reader.read(&mut read_buf)?;
                     if n == 0 {
@@ -1212,14 +1207,14 @@ impl BrokerStore {
             out.flush()?;
             drop(out);
             let actual = format_sha256_digest(hasher.finalize());
-            if actual != hash {
+            if actual != safe_hash {
                 return Err(SyncerError::HashError(format!(
-                    "Assembled blob hash mismatch: expected {hash}, got {actual}"
+                    "Assembled blob hash mismatch: expected {safe_hash}, got {actual}"
                 )));
             }
-            fs::rename(&tmp, self.blob_dir.join(hash))?;
-            self.cache_published_manifest(hash, manifest.clone());
-            let _ = fs::remove_dir_all(self.pending_dir(hash));
+            fs::rename(&tmp, self.blob_dir.join(&safe_hash))?;
+            self.cache_published_manifest(&safe_hash, manifest.clone());
+            let _ = fs::remove_dir_all(self.pending_dir(&safe_hash)?);
             Ok(())
         })();
         if result.is_err() {
@@ -1281,20 +1276,22 @@ impl BrokerStore {
         self.published_manifests.insert(hash.to_string(), manifest);
     }
 
-    fn pending_dir(&self, hash: &str) -> PathBuf {
-        self.blob_dir.join(PENDING_DIR_NAME).join(hash)
+    fn pending_dir(&self, hash: &str) -> Result<PathBuf, SyncerError> {
+        let safe_hash = canonical_sha256_hex(hash)?;
+        Ok(self.blob_dir.join(PENDING_DIR_NAME).join(safe_hash))
     }
 
-    fn manifest_path(&self, hash: &str) -> PathBuf {
-        self.pending_dir(hash).join(MANIFEST_FILE_NAME)
+    fn manifest_path(&self, hash: &str) -> Result<PathBuf, SyncerError> {
+        Ok(self.pending_dir(hash)?.join(MANIFEST_FILE_NAME))
     }
 
-    fn chunk_path(&self, hash: &str, index: usize) -> PathBuf {
-        self.pending_dir(hash).join(format!("chunk-{index:06}"))
+    fn chunk_path(&self, hash: &str, index: usize) -> Result<PathBuf, SyncerError> {
+        Ok(self.pending_dir(hash)?.join(format!("chunk-{index:06}")))
     }
 
     fn load_pending_manifest(&self, hash: &str) -> Result<Option<ChunkManifest>, SyncerError> {
-        let path = self.manifest_path(hash);
+        let safe_hash = canonical_sha256_hex(hash)?;
+        let path = self.manifest_path(&safe_hash)?;
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1302,7 +1299,7 @@ impl BrokerStore {
         };
         let manifest: ChunkManifest = serde_json::from_slice(&raw)
             .map_err(|e| SyncerError::ValidationError(format!("Invalid chunk manifest: {e}")))?;
-        validate_chunk_manifest(hash, &manifest)?;
+        validate_chunk_manifest(&safe_hash, &manifest)?;
         Ok(Some(manifest))
     }
 }
@@ -1435,6 +1432,33 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Decodes a canonical 64-character lowercase SHA-256 hex digest into raw bytes and
+/// re-encodes it from those bytes so no raw caller-provided string reaches filesystem paths.
+fn canonical_sha256_hex(raw: &str) -> Result<String, SyncerError> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+    }
+    let mut digest = [0u8; 32];
+    for (i, slot) in digest.iter_mut().enumerate() {
+        let hi = decode_lower_hex_nibble(bytes[i * 2])
+            .ok_or_else(|| SyncerError::ValidationError("Invalid SHA-256 hash".into()))?;
+        let lo = decode_lower_hex_nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| SyncerError::ValidationError("Invalid SHA-256 hash".into()))?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(format_sha256_digest(digest))
+}
+
+/// Decodes a single lowercase ASCII hex digit (`0-9`, `a-f`).
+fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
 }
 
 /// Returns the current Unix timestamp in seconds.
@@ -1625,7 +1649,7 @@ mod tests {
             .unwrap();
 
         // Corrupt a staged chunk and verify re-upload repairs it
-        fs::write(store.chunk_path(&hash, 1), b"corrupt").unwrap();
+        fs::write(store.chunk_path(&hash, 1).unwrap(), b"corrupt").unwrap();
         assert!(
             store
                 .read_chunk(&hash, 1)
@@ -1648,7 +1672,10 @@ mod tests {
             store.complete_chunked_blob(&hash).is_ok(),
             "idempotent complete"
         );
-        assert!(!store.pending_dir(&hash).exists(), "pending dir cleaned up");
+        assert!(
+            !store.pending_dir(&hash).unwrap().exists(),
+            "pending dir cleaned up"
+        );
         assert_eq!(store.chunk_manifest(&hash).unwrap(), Some(manifest));
         assert_eq!(
             store.read_chunk(&hash, 0).unwrap().unwrap(),
@@ -1708,7 +1735,7 @@ mod tests {
         let data = b"abandoned".to_vec();
         let (hash, manifest) = chunk_manifest_for(&data);
         store.save_chunk_manifest(&hash, &manifest).unwrap();
-        let manifest_path = store.manifest_path(&hash);
+        let manifest_path = store.manifest_path(&hash).unwrap();
         let old = SystemTime::now() - std::time::Duration::from_secs(2 * PENDING_UPLOAD_TTL_SECS);
         fs::File::options()
             .write(true)
@@ -1724,6 +1751,15 @@ mod tests {
             1
         );
         assert!(store.chunk_manifest(&hash).unwrap().is_none());
-        assert!(!store.pending_dir(&hash).exists());
+        assert!(!store.pending_dir(&hash).unwrap().exists());
+    }
+
+    #[test]
+    fn canonical_sha256_hex_rejects_invalid_and_round_trips_valid() {
+        let valid = sha256_bytes(b"hello");
+        assert_eq!(canonical_sha256_hex(&valid).unwrap(), valid);
+        assert!(canonical_sha256_hex(&valid.to_ascii_uppercase()).is_err());
+        assert!(canonical_sha256_hex("short").is_err());
+        assert!(canonical_sha256_hex(&format!("../{}", &valid[3..])).is_err());
     }
 }
