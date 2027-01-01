@@ -8,12 +8,13 @@
 use crate::config::identity::client_id_hex;
 use crate::error::SyncerError;
 use crate::protocol::sync::ConflictStrategy;
+use crate::protocol::wire::MAX_WIRE_FRAME_LEN;
 use crate::protocol::wire::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, FolderAcl, FolderSummary, LocalFolderState, ManifestEntry,
     MutationEnvelope, PROTOCOL_VERSION, PendingPairNotice, WireFrame, auth_signing_message,
     normalize_rel_path, wire_codec,
 };
-use crate::protocol::{decode_rkyv, encode_rkyv};
+use crate::protocol::{decode_wire_rkyv, encode_rkyv, encode_wire_rkyv};
 use crate::sync::apply::{EchoSuppressor, apply_mutation};
 use crate::sync::hash::{sha256_bytes, sha256_file};
 use crate::sync::should_ignore_path;
@@ -48,8 +49,8 @@ enum ClientTransport {
 impl ClientTransport {
     /// Serializes and sends a single `WireFrame`.
     async fn send_wire(&mut self, frame: &WireFrame) -> Result<(), SyncerError> {
-        let encoded = encode_rkyv(frame).map_err(SyncerError::Communication)?;
-        let bytes = Bytes::copy_from_slice(&encoded);
+        let encoded = encode_wire_rkyv(frame).map_err(SyncerError::Communication)?;
+        let bytes = Bytes::from(encoded);
         match self {
             ClientTransport::Tcp(framed) => framed
                 .send(bytes)
@@ -83,7 +84,7 @@ impl ClientTransport {
         match self {
             ClientTransport::Tcp(framed) => match framed.next().await {
                 None => Ok(None),
-                Some(Ok(bytes)) => decode_rkyv::<WireFrame>(&bytes)
+                Some(Ok(bytes)) => decode_wire_rkyv::<WireFrame>(&bytes, MAX_WIRE_FRAME_LEN)
                     .map(Some)
                     .map_err(SyncerError::Communication),
                 Some(Err(e)) => Err(SyncerError::Communication(format!(
@@ -94,7 +95,7 @@ impl ClientTransport {
                 match ws.next().await {
                     None => return Ok(None),
                     Some(Ok(WsMessage::Binary(bytes))) => {
-                        return decode_rkyv::<WireFrame>(&bytes)
+                        return decode_wire_rkyv::<WireFrame>(&bytes, MAX_WIRE_FRAME_LEN)
                             .map(Some)
                             .map_err(SyncerError::Communication);
                     }
@@ -1336,27 +1337,6 @@ fn persist_local_folders(
     fs::write(&tmp, serialized)?;
     fs::rename(&tmp, path)?;
     Ok(())
-}
-
-/// Fetches the server's bidirectional protocol listener port via `GET /protocol/info`.
-pub async fn fetch_protocol_port(authority: &str) -> Result<u16, SyncerError> {
-    let mut stream = TcpStream::connect(authority).await.map_err(|e| {
-        SyncerError::Communication(format!("Failed to connect to server {authority}: {e}"))
-    })?;
-    let req =
-        format!("GET /protocol/info HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
-    let (status, body) = parse_http_response(&resp)?;
-    if status != 200 {
-        return Err(SyncerError::Communication(format!(
-            "Server /protocol/info returned HTTP {status}"
-        )));
-    }
-    let text = String::from_utf8_lossy(body).trim().to_string();
-    text.parse::<u16>()
-        .map_err(|e| SyncerError::Communication(format!("Invalid protocol port '{text}': {e}")))
 }
 
 /// Sends `PUT /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS).

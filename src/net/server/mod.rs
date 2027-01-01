@@ -7,24 +7,16 @@ use crate::config::{
     resolve_port,
 };
 use crate::net::tls::{ensure_server_tls_files, load_tls_acceptor, serve_axum_tls};
-use crate::protocol::sync::{NetInfo, User};
 use crate::sync::STATE_DIR_NAME;
 use axum::extract::FromRef;
-use dashmap::DashMap;
 use routes::setup_routes_with_state;
 use std::{path::PathBuf, sync::Arc};
 use store::BrokerStore;
 use tokio::net::TcpListener;
 
-pub type UserPool = Arc<DashMap<String, (User, User)>>;
-pub type ClientPool = Arc<DashMap<String, NetInfo>>;
-
 #[derive(Clone)]
 pub struct ServerState {
-    pub users: UserPool,
-    pub clients: ClientPool,
     pub broker: Arc<BrokerStore>,
-    pub protocol_port: u16,
 }
 
 impl Default for ServerState {
@@ -38,24 +30,7 @@ impl Default for ServerState {
             BrokerStore::open_temporary(tmp_blobs)
                 .expect("failed to initialize temporary broker store"),
         );
-        Self {
-            users: Arc::new(DashMap::new()),
-            clients: Arc::new(DashMap::new()),
-            broker,
-            protocol_port: 0,
-        }
-    }
-}
-
-impl FromRef<ServerState> for UserPool {
-    fn from_ref(state: &ServerState) -> Self {
-        Arc::clone(&state.users)
-    }
-}
-
-impl FromRef<ServerState> for ClientPool {
-    fn from_ref(state: &ServerState) -> Self {
-        Arc::clone(&state.clients)
+        Self { broker }
     }
 }
 
@@ -172,9 +147,9 @@ pub async fn build_server(
     };
 
     // When TLS is enabled, both `wss://<server>/ws` and `https://<server>/blobs/{hash}` share
-    // the single server port. Otherwise keep the plaintext TCP protocol listener for compatibility.
-    let (proto_listener, actual_proto_port) = if tls_acceptor.is_some() {
-        (None, port)
+    // the single server port. Otherwise keep the plaintext TCP protocol listener for local dev.
+    let proto_listener = if tls_acceptor.is_some() {
+        None
     } else {
         let requested_proto_port = shared_cfg
             .server
@@ -194,18 +169,11 @@ pub async fn build_server(
                 }
             },
         };
-        let actual_proto_port = proto_listener
-            .local_addr()
-            .map(|a| a.port())
-            .unwrap_or(requested_proto_port);
-        (Some(proto_listener), actual_proto_port)
+        Some(proto_listener)
     };
 
     let state = ServerState {
-        users: Arc::new(DashMap::new()),
-        clients: Arc::new(DashMap::new()),
         broker: Arc::clone(&broker_store),
-        protocol_port: actual_proto_port,
     };
     let app = setup_routes_with_state(state);
 

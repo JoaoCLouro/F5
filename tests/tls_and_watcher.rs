@@ -92,12 +92,7 @@ async fn wss_single_port_pairing_binary_sync_and_untrusted_ca_rejection() {
     let authority = format!("127.0.0.1:{port}");
     let ws_url = format!("wss://{authority}/ws");
 
-    let state = ServerState {
-        users: Arc::new(dashmap::DashMap::new()),
-        clients: Arc::new(dashmap::DashMap::new()),
-        broker: store,
-        protocol_port: port,
-    };
+    let state = ServerState { broker: store };
     let app = setup_routes_with_state(state);
     let server_task = tokio::spawn(serve_axum_tls(listener, app, acceptor));
 
