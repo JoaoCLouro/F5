@@ -7,19 +7,22 @@
 
 use crate::error::SyncerError;
 use crate::protocol::wire::{
-    DEFAULT_INVITE_TTL_SECS, DEFAULT_OP_LOG_CAPACITY, DEFAULT_PENDING_TTL_SECS,
-    DEFAULT_SESSION_TTL_SECS, FolderAcl, FolderSummary, MAX_BLOB_SIZE, ManifestConflict,
-    ManifestEntry, MutationEnvelope, PeerInfo, PendingPairNotice, ProtocolErrorCode, ReconcilePlan,
-    WireFrame, format_invite_token, normalize_rel_path,
+    BLOB_CHUNK_SIZE, ChunkManifest, ChunkUploadStatus, DEFAULT_INVITE_TTL_SECS,
+    DEFAULT_OP_LOG_CAPACITY, DEFAULT_PENDING_TTL_SECS, DEFAULT_SESSION_TTL_SECS, FolderAcl,
+    FolderSummary, MAX_BLOB_CHUNKS, MAX_BLOB_SIZE, ManifestConflict, ManifestEntry,
+    MutationEnvelope, PeerInfo, PendingPairNotice, ProtocolErrorCode, ReconcilePlan, WireFrame,
+    format_invite_token, normalize_rel_path,
 };
 use crate::protocol::{decode_rkyv, encode_rkyv};
-use crate::sync::hash::sha256_bytes;
+use crate::sync::hash::{chunk_hash, format_sha256_digest, sha256_bytes};
 use dashmap::DashMap;
 use rand_core::{OsRng, RngCore};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +36,17 @@ const INVITES_TREE: &str = "invites";
 const PENDING_TREE: &str = "pending";
 
 static BLOB_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Last Unix second at which stale pending uploads were swept (throttles HTTP-triggered GC).
+static LAST_PENDING_GC: AtomicU64 = AtomicU64::new(0);
+
+const PENDING_DIR_NAME: &str = ".pending";
+const MANIFEST_FILE_NAME: &str = "manifest.json";
+/// Pending uploads older than this are discarded on startup / manifest creation.
+const PENDING_UPLOAD_TTL_SECS: u64 = DEFAULT_SESSION_TTL_SECS;
+/// Minimum interval between HTTP-triggered stale pending upload sweeps.
+const PENDING_GC_INTERVAL_SECS: u64 = 60;
+/// Maximum number of published blob manifests cached for single-chunk reads.
+const MANIFEST_CACHE_LIMIT: usize = 128;
 
 /// A node's membership entry, directional ACL, and offline catch-up flag inside a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -98,6 +112,8 @@ pub struct BrokerStore {
     discoverable: DashMap<String, u64>,
     /// Currently connected outbound streams: `node_id -> sender`
     online: DashMap<String, mpsc::Sender<WireFrame>>,
+    /// Bounded cache of deterministic manifests for published blobs (avoids repeated full-file scans).
+    published_manifests: DashMap<String, ChunkManifest>,
 }
 
 impl BrokerStore {
@@ -108,14 +124,17 @@ impl BrokerStore {
         fs::create_dir_all(&db_dir).map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
         fs::create_dir_all(&blob_dir).map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
         let db = sled::open(&db_dir).map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-        Ok(Self {
+        let store = Self {
             db,
             blob_dir,
             op_log_capacity: DEFAULT_OP_LOG_CAPACITY,
             sessions: DashMap::new(),
             discoverable: DashMap::new(),
             online: DashMap::new(),
-        })
+            published_manifests: DashMap::new(),
+        };
+        store.cleanup_stale_pending_uploads(PENDING_UPLOAD_TTL_SECS)?;
+        Ok(store)
     }
 
     /// Opens an ephemeral in-memory broker store (used in unit tests).
@@ -125,14 +144,17 @@ impl BrokerStore {
             .temporary(true)
             .open()
             .map_err(|e| SyncerError::DatabaseError(e.to_string()))?;
-        Ok(Self {
+        let store = Self {
             db,
             blob_dir,
             op_log_capacity: DEFAULT_OP_LOG_CAPACITY,
             sessions: DashMap::new(),
             discoverable: DashMap::new(),
             online: DashMap::new(),
-        })
+            published_manifests: DashMap::new(),
+        };
+        store.cleanup_stale_pending_uploads(PENDING_UPLOAD_TTL_SECS)?;
+        Ok(store)
     }
 
     /// Overrides how many recent mutations each folder keeps in its op-log ring buffer.
@@ -971,6 +993,412 @@ impl BrokerStore {
     pub fn has_blob(&self, hash: &str) -> bool {
         is_valid_sha256_hex(hash) && self.blob_dir.join(hash).exists()
     }
+
+    /// Returns the path and byte length of a published blob, or `None` if absent.
+    pub fn blob_path(&self, hash: &str) -> Result<Option<(PathBuf, u64)>, SyncerError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+        }
+        let target = self.blob_dir.join(hash);
+        match fs::metadata(&target) {
+            Ok(meta) if meta.is_file() => Ok(Some((target, meta.len()))),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(SyncerError::Io(e)),
+        }
+    }
+
+    /// Atomically records (or confirms an identical) chunk manifest for a resumable upload.
+    /// Returns `ConflictError` if a different manifest is already pending for the same hash.
+    pub fn save_chunk_manifest(
+        &self,
+        hash: &str,
+        manifest: &ChunkManifest,
+    ) -> Result<(), SyncerError> {
+        validate_chunk_manifest(hash, manifest)?;
+        self.maybe_gc_pending_uploads()?;
+        if self.has_blob(hash) {
+            return Ok(());
+        }
+        let path = self.manifest_path(hash);
+        if let Some(existing) = self.load_pending_manifest(hash)? {
+            if &existing != manifest {
+                return Err(SyncerError::ConflictError(format!(
+                    "Conflicting pending manifest for blob {hash}"
+                )));
+            }
+            return Ok(());
+        }
+        let body = serde_json::to_vec(manifest)
+            .map_err(|e| SyncerError::ValidationError(format!("Invalid manifest JSON: {e}")))?;
+        atomic_write(&path, &body)
+    }
+
+    /// Returns the chunk manifest for a pending or published blob, or `None` if unknown.
+    pub fn chunk_manifest(&self, hash: &str) -> Result<Option<ChunkManifest>, SyncerError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+        }
+        if let Some((path, size)) = self.blob_path(hash)? {
+            if let Some(manifest) = self.published_manifests.get(hash) {
+                return Ok(Some(manifest.clone()));
+            }
+            let manifest = manifest_from_blob(&path, hash, size)?;
+            self.cache_published_manifest(hash, manifest.clone());
+            return Ok(Some(manifest));
+        }
+        self.load_pending_manifest(hash)
+    }
+
+    /// Returns upload status, including the set of already-received chunk indices for resume.
+    pub fn chunk_upload_status(
+        &self,
+        hash: &str,
+    ) -> Result<Option<ChunkUploadStatus>, SyncerError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+        }
+        if self.has_blob(hash) {
+            return Ok(Some(ChunkUploadStatus {
+                complete: true,
+                manifest: None,
+                received: Vec::new(),
+            }));
+        }
+        let Some(manifest) = self.load_pending_manifest(hash)? else {
+            return Ok(None);
+        };
+        let dir = self.pending_dir(hash);
+        let mut received = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if let Some(index) = name
+                    .strip_prefix("chunk-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    && index < manifest.chunk_hashes.len()
+                    && entry.path().is_file()
+                {
+                    received.push(index);
+                }
+            }
+        }
+        received.sort_unstable();
+        Ok(Some(ChunkUploadStatus {
+            complete: false,
+            manifest: Some(manifest),
+            received,
+        }))
+    }
+
+    /// Validates and atomically stores one fixed-size chunk of a pending upload.
+    /// Re-uploading an identical chunk is a no-op (idempotent/resumable).
+    pub fn store_chunk(&self, hash: &str, index: usize, bytes: &[u8]) -> Result<(), SyncerError> {
+        let manifest = self
+            .chunk_manifest(hash)?
+            .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
+        let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
+            SyncerError::ValidationError(format!("Chunk index {index} out of range"))
+        })?;
+        if bytes.len() != expected_len {
+            return Err(SyncerError::ValidationError(format!(
+                "Chunk {index} length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            )));
+        }
+        let expected_hash = &manifest.chunk_hashes[index];
+        let actual_hash = chunk_hash(hash, index, bytes);
+        if actual_hash != *expected_hash {
+            return Err(SyncerError::HashError(format!(
+                "Chunk {index} hash mismatch: expected {expected_hash}, got {actual_hash}"
+            )));
+        }
+
+        if self.has_blob(hash) {
+            return Ok(());
+        }
+        let path = self.chunk_path(hash, index);
+        if path.exists() {
+            // Verify the already-staged chunk; repair it atomically if it was corrupted.
+            match fs::read(&path) {
+                Ok(staged) if chunk_hash(hash, index, &staged) == *expected_hash => return Ok(()),
+                _ => {}
+            }
+        }
+        atomic_write(&path, bytes)
+    }
+
+    /// Reads and verifies a single chunk from a published or pending blob.
+    pub fn read_chunk(&self, hash: &str, index: usize) -> Result<Option<Vec<u8>>, SyncerError> {
+        let manifest = self.chunk_manifest(hash)?.ok_or_else(|| {
+            SyncerError::ValidationError("Blob and chunk manifest not found".into())
+        })?;
+        let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
+            SyncerError::ValidationError(format!("Chunk index {index} out of range"))
+        })?;
+        let expected_hash = &manifest.chunk_hashes[index];
+
+        let bytes = if let Some((path, _)) = self.blob_path(hash)? {
+            use std::io::Seek;
+            let mut file = File::open(path)?;
+            file.seek(std::io::SeekFrom::Start(
+                (index as u64).saturating_mul(manifest.chunk_size as u64),
+            ))?;
+            let mut buf = vec![0u8; expected_len];
+            file.read_exact(&mut buf)?;
+            buf
+        } else {
+            let path = self.chunk_path(hash, index);
+            match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(SyncerError::Io(e)),
+            }
+        };
+
+        let actual_hash = chunk_hash(hash, index, &bytes);
+        if actual_hash != *expected_hash {
+            return Err(SyncerError::HashError(format!(
+                "Chunk {index} integrity check failed: expected {expected_hash}, got {actual_hash}"
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Streams all verified chunks into a temporary file, checks the whole-file SHA-256
+    /// identity, and atomically publishes the blob. Cleans up the pending upload on success.
+    pub fn complete_chunked_blob(&self, hash: &str) -> Result<(), SyncerError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+        }
+        if self.has_blob(hash) {
+            return Ok(());
+        }
+        let manifest = self
+            .load_pending_manifest(hash)?
+            .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
+        for index in 0..manifest.chunk_hashes.len() {
+            if !self.chunk_path(hash, index).exists() {
+                return Err(SyncerError::ConflictError(format!(
+                    "Chunked upload for {hash} is missing chunk {index}"
+                )));
+            }
+        }
+
+        let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .blob_dir
+            .join(format!(".{hash}.{}.{seq}.assemble.tmp", std::process::id()));
+        let result = (|| -> Result<(), SyncerError> {
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
+            let mut hasher = sha2::Sha256::new();
+            let mut read_buf = [0u8; 64 * 1024];
+            for index in 0..manifest.chunk_hashes.len() {
+                let mut reader =
+                    BufReader::with_capacity(64 * 1024, File::open(self.chunk_path(hash, index))?);
+                loop {
+                    let n = reader.read(&mut read_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&read_buf[..n]);
+                    out.write_all(&read_buf[..n])?;
+                }
+            }
+            out.flush()?;
+            drop(out);
+            let actual = format_sha256_digest(hasher.finalize());
+            if actual != hash {
+                return Err(SyncerError::HashError(format!(
+                    "Assembled blob hash mismatch: expected {hash}, got {actual}"
+                )));
+            }
+            fs::rename(&tmp, self.blob_dir.join(hash))?;
+            self.cache_published_manifest(hash, manifest.clone());
+            let _ = fs::remove_dir_all(self.pending_dir(hash));
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Removes pending upload directories whose manifest is older than `max_age_secs`.
+    /// Returns the number of abandoned uploads discarded.
+    pub fn cleanup_stale_pending_uploads(&self, max_age_secs: u64) -> Result<usize, SyncerError> {
+        let dir = self.blob_dir.join(PENDING_DIR_NAME);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(SyncerError::Io(e)),
+        };
+        let now = now_secs();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(hash) = name.to_str() else { continue };
+            if !is_valid_sha256_hex(hash) || !entry.path().is_dir() {
+                continue;
+            }
+            let age = fs::metadata(entry.path().join(MANIFEST_FILE_NAME))
+                .or_else(|_| fs::metadata(entry.path()))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(now);
+            if now.saturating_sub(age) > max_age_secs && fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Runs a throttled sweep of abandoned pending uploads when new manifests arrive.
+    fn maybe_gc_pending_uploads(&self) -> Result<(), SyncerError> {
+        let now = now_secs();
+        let last = LAST_PENDING_GC.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= PENDING_GC_INTERVAL_SECS
+            && LAST_PENDING_GC
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.cleanup_stale_pending_uploads(PENDING_UPLOAD_TTL_SECS)?;
+        }
+        Ok(())
+    }
+
+    /// Stores a published blob's manifest in the bounded in-memory cache.
+    fn cache_published_manifest(&self, hash: &str, manifest: ChunkManifest) {
+        if self.published_manifests.len() >= MANIFEST_CACHE_LIMIT {
+            self.published_manifests.clear();
+        }
+        self.published_manifests.insert(hash.to_string(), manifest);
+    }
+
+    fn pending_dir(&self, hash: &str) -> PathBuf {
+        self.blob_dir.join(PENDING_DIR_NAME).join(hash)
+    }
+
+    fn manifest_path(&self, hash: &str) -> PathBuf {
+        self.pending_dir(hash).join(MANIFEST_FILE_NAME)
+    }
+
+    fn chunk_path(&self, hash: &str, index: usize) -> PathBuf {
+        self.pending_dir(hash).join(format!("chunk-{index:06}"))
+    }
+
+    fn load_pending_manifest(&self, hash: &str) -> Result<Option<ChunkManifest>, SyncerError> {
+        let path = self.manifest_path(hash);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SyncerError::Io(e)),
+        };
+        let manifest: ChunkManifest = serde_json::from_slice(&raw)
+            .map_err(|e| SyncerError::ValidationError(format!("Invalid chunk manifest: {e}")))?;
+        validate_chunk_manifest(hash, &manifest)?;
+        Ok(Some(manifest))
+    }
+}
+
+/// Writes `bytes` to `path` via a same-directory temp file and atomic rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SyncerError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "blob".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<(), SyncerError> {
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Validates manifest shape, chunk count, chunk size, and per-chunk hash syntax.
+fn validate_chunk_manifest(hash: &str, manifest: &ChunkManifest) -> Result<(), SyncerError> {
+    if !is_valid_sha256_hex(hash) {
+        return Err(SyncerError::ValidationError("Invalid SHA-256 hash".into()));
+    }
+    if manifest.chunk_size != BLOB_CHUNK_SIZE {
+        return Err(SyncerError::ValidationError(format!(
+            "Chunk size must be {BLOB_CHUNK_SIZE}"
+        )));
+    }
+    if manifest.size as usize > MAX_BLOB_SIZE {
+        return Err(SyncerError::ValidationError(
+            "Blob exceeds maximum size".into(),
+        ));
+    }
+    let expected_chunks = if manifest.size == 0 {
+        0
+    } else {
+        ((manifest.size - 1) / BLOB_CHUNK_SIZE as u64 + 1) as usize
+    };
+    if expected_chunks > MAX_BLOB_CHUNKS || manifest.chunk_hashes.len() != expected_chunks {
+        return Err(SyncerError::ValidationError(format!(
+            "Manifest must declare {expected_chunks} chunks, got {}",
+            manifest.chunk_hashes.len()
+        )));
+    }
+    for (index, chunk_hash_hex) in manifest.chunk_hashes.iter().enumerate() {
+        if !is_valid_sha256_hex(chunk_hash_hex) {
+            return Err(SyncerError::ValidationError(format!(
+                "Invalid SHA-256 hash for chunk {index}"
+            )));
+        }
+        let len = manifest.expected_chunk_len(index).unwrap_or(0);
+        if len == 0 || len > BLOB_CHUNK_SIZE {
+            return Err(SyncerError::ValidationError(format!(
+                "Invalid length for chunk {index}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Computes the deterministic chunk manifest of a published blob on disk (bounded 1 MiB buffer).
+fn manifest_from_blob(path: &Path, hash: &str, size: u64) -> Result<ChunkManifest, SyncerError> {
+    let mut file = File::open(path)?;
+    let mut chunk_hashes = Vec::new();
+    let mut chunk_buf = Vec::with_capacity(BLOB_CHUNK_SIZE);
+    let mut read_buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut read_buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut slice = &read_buf[..n];
+        while !slice.is_empty() {
+            let room = BLOB_CHUNK_SIZE - chunk_buf.len();
+            let take = room.min(slice.len());
+            chunk_buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if chunk_buf.len() == BLOB_CHUNK_SIZE {
+                chunk_hashes.push(chunk_hash(hash, chunk_hashes.len(), &chunk_buf));
+                chunk_buf.clear();
+            }
+        }
+    }
+    if !chunk_buf.is_empty() {
+        chunk_hashes.push(chunk_hash(hash, chunk_hashes.len(), &chunk_buf));
+    }
+    Ok(ChunkManifest {
+        size,
+        chunk_size: BLOB_CHUNK_SIZE,
+        chunk_hashes,
+    })
 }
 
 /// Formats a zero-padded op-log key so lexicographic scan order matches numeric revision order.
@@ -1092,5 +1520,191 @@ mod tests {
             }
             other => panic!("expected MissedOps, got {other:?}"),
         }
+    }
+
+    fn chunk_manifest_for(data: &[u8]) -> (String, ChunkManifest) {
+        let hash = sha256_bytes(data);
+        let mut chunk_hashes = Vec::new();
+        for (index, chunk) in data.chunks(BLOB_CHUNK_SIZE).enumerate() {
+            chunk_hashes.push(chunk_hash(&hash, index, chunk));
+        }
+        (
+            hash,
+            ChunkManifest {
+                size: data.len() as u64,
+                chunk_size: BLOB_CHUNK_SIZE,
+                chunk_hashes,
+            },
+        )
+    }
+
+    #[test]
+    fn chunked_upload_is_resumable_idempotent_and_verified() {
+        let dir = tempdir().unwrap();
+        let store = BrokerStore::open_temporary(dir.path().join("blobs")).unwrap();
+        let data = vec![0x42u8; BLOB_CHUNK_SIZE + 333];
+        let (hash, manifest) = chunk_manifest_for(&data);
+
+        assert!(store.chunk_manifest(&hash).unwrap().is_none());
+        assert!(store.chunk_upload_status(&hash).unwrap().is_none());
+        store.save_chunk_manifest(&hash, &manifest).unwrap();
+        // Idempotent manifest declaration
+        store.save_chunk_manifest(&hash, &manifest).unwrap();
+        // Conflicting manifest rejected
+        let mut other = manifest.clone();
+        other.size += 1;
+        assert!(matches!(
+            store.save_chunk_manifest(&hash, &other),
+            Err(SyncerError::ConflictError(_))
+        ));
+
+        let status = store.chunk_upload_status(&hash).unwrap().unwrap();
+        assert!(!status.complete);
+        assert_eq!(status.manifest, Some(manifest.clone()));
+        assert!(status.received.is_empty());
+
+        // Wrong length / wrong content rejected
+        assert!(matches!(
+            store.store_chunk(&hash, 0, &data[..10]),
+            Err(SyncerError::ValidationError(_))
+        ));
+        let mut bad = data[..BLOB_CHUNK_SIZE].to_vec();
+        bad[0] ^= 1;
+        assert!(matches!(
+            store.store_chunk(&hash, 0, &bad),
+            Err(SyncerError::HashError(_))
+        ));
+        assert!(matches!(
+            store.store_chunk(&hash, 99, &data[..BLOB_CHUNK_SIZE]),
+            Err(SyncerError::ValidationError(_))
+        ));
+
+        // Complete before all chunks arrive fails
+        assert!(matches!(
+            store.complete_chunked_blob(&hash),
+            Err(SyncerError::ConflictError(_))
+        ));
+
+        // Upload chunk 0 twice (idempotent), then chunk 1
+        store
+            .store_chunk(&hash, 0, &data[..BLOB_CHUNK_SIZE])
+            .unwrap();
+        store
+            .store_chunk(&hash, 0, &data[..BLOB_CHUNK_SIZE])
+            .unwrap();
+        assert_eq!(
+            store.chunk_upload_status(&hash).unwrap().unwrap().received,
+            vec![0]
+        );
+        assert_eq!(
+            store.read_chunk(&hash, 1).unwrap(),
+            None,
+            "missing chunk returns None"
+        );
+        store
+            .store_chunk(&hash, 1, &data[BLOB_CHUNK_SIZE..])
+            .unwrap();
+
+        // Corrupt a staged chunk and verify re-upload repairs it
+        fs::write(store.chunk_path(&hash, 1), b"corrupt").unwrap();
+        assert!(
+            store
+                .read_chunk(&hash, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("integrity")
+        );
+        store
+            .store_chunk(&hash, 1, &data[BLOB_CHUNK_SIZE..])
+            .unwrap();
+        assert_eq!(
+            store.read_chunk(&hash, 1).unwrap().unwrap(),
+            data[BLOB_CHUNK_SIZE..]
+        );
+
+        // Publish atomically after final whole-file verification
+        store.complete_chunked_blob(&hash).unwrap();
+        assert_eq!(store.read_blob(&hash).unwrap().unwrap(), data);
+        assert!(
+            store.complete_chunked_blob(&hash).is_ok(),
+            "idempotent complete"
+        );
+        assert!(!store.pending_dir(&hash).exists(), "pending dir cleaned up");
+        assert_eq!(store.chunk_manifest(&hash).unwrap(), Some(manifest));
+        assert_eq!(
+            store.read_chunk(&hash, 0).unwrap().unwrap(),
+            data[..BLOB_CHUNK_SIZE]
+        );
+        assert_eq!(
+            store.read_chunk(&hash, 1).unwrap().unwrap(),
+            data[BLOB_CHUNK_SIZE..]
+        );
+        assert!(store.chunk_upload_status(&hash).unwrap().unwrap().complete);
+    }
+
+    #[test]
+    fn complete_rejects_assembled_hash_mismatch_and_invalid_manifest() {
+        let dir = tempdir().unwrap();
+        let store = BrokerStore::open_temporary(dir.path().join("blobs")).unwrap();
+        let data = b"hello chunks".to_vec();
+        let (hash, mut manifest) = chunk_manifest_for(&data);
+        manifest.chunk_size = 1024;
+        assert!(matches!(
+            store.save_chunk_manifest(&hash, &manifest),
+            Err(SyncerError::ValidationError(_))
+        ));
+
+        let (_, valid) = chunk_manifest_for(&data);
+        store.save_chunk_manifest(&hash, &valid).unwrap();
+        // The expected chunk hash mismatches -> store_chunk rejects bad bytes.
+        assert!(matches!(
+            store.store_chunk(&hash, 0, &vec![0xAA; data.len()]),
+            Err(SyncerError::HashError(_))
+        ));
+
+        // Forge a manifest whose chunk digest is self-consistent but whose bytes do not
+        // hash to the declared whole-file identity; final assembly must reject it.
+        let forged = b"different content";
+        let claimed = sha256_bytes(b"claimed content");
+        let forged_manifest = ChunkManifest {
+            size: forged.len() as u64,
+            chunk_size: BLOB_CHUNK_SIZE,
+            chunk_hashes: vec![chunk_hash(&claimed, 0, forged)],
+        };
+        store
+            .save_chunk_manifest(&claimed, &forged_manifest)
+            .unwrap();
+        store.store_chunk(&claimed, 0, forged).unwrap();
+        assert!(matches!(
+            store.complete_chunked_blob(&claimed),
+            Err(SyncerError::HashError(_))
+        ));
+        assert!(!store.has_blob(&claimed));
+    }
+
+    #[test]
+    fn stale_pending_uploads_are_swept() {
+        let dir = tempdir().unwrap();
+        let store = BrokerStore::open_temporary(dir.path().join("blobs")).unwrap();
+        let data = b"abandoned".to_vec();
+        let (hash, manifest) = chunk_manifest_for(&data);
+        store.save_chunk_manifest(&hash, &manifest).unwrap();
+        let manifest_path = store.manifest_path(&hash);
+        let old = SystemTime::now() - std::time::Duration::from_secs(2 * PENDING_UPLOAD_TTL_SECS);
+        fs::File::options()
+            .write(true)
+            .open(&manifest_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .cleanup_stale_pending_uploads(PENDING_UPLOAD_TTL_SECS)
+                .unwrap(),
+            1
+        );
+        assert!(store.chunk_manifest(&hash).unwrap().is_none());
+        assert!(!store.pending_dir(&hash).exists());
     }
 }

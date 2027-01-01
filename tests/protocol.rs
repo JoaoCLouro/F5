@@ -7,8 +7,8 @@ use f5::net::server::broker::serve_broker;
 use f5::net::server::routes::setup_routes_with_state;
 use f5::net::server::store::BrokerStore;
 use f5::protocol::sync::ConflictStrategy;
-use f5::protocol::wire::FolderAcl;
-use f5::sync::hash::sha256_bytes;
+use f5::protocol::wire::{BLOB_CHUNK_SIZE, ChunkManifest, ChunkUploadStatus, FolderAcl};
+use f5::sync::hash::{chunk_hash, sha256_bytes};
 use rand_core::OsRng;
 use std::fs;
 use std::sync::Arc;
@@ -935,39 +935,6 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
     let broker = TestBroker::start(None).await;
     let (token, _) = broker.store.create_session("node-test");
 
-    async fn raw_http(
-        addr: &str,
-        method: &str,
-        path: &str,
-        auth: Option<&str>,
-        body: &[u8],
-    ) -> u16 {
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        let auth_hdr = auth
-            .map(|t| format!("Authorization: Bearer {t}\r\n"))
-            .unwrap_or_default();
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        s.write_all(req.as_bytes()).await.unwrap();
-        if !body.is_empty() {
-            s.write_all(body).await.unwrap();
-        }
-        let mut raw = Vec::new();
-        s.read_to_end(&mut raw).await.unwrap();
-        let line = String::from_utf8_lossy(&raw)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string();
-        line.split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u16>()
-            .unwrap()
-    }
-
     let payload = b"blob check payload";
     let hash = sha256_bytes(payload);
     let missing_hash = "0".repeat(64);
@@ -1083,4 +1050,508 @@ async fn blob_http_endpoints_validate_auth_hash_and_missing_objects() {
         .await,
         200
     );
+}
+
+/// Sends one raw HTTP/1.1 request and returns its status code.
+async fn raw_http(addr: &str, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> u16 {
+    raw_http_response(addr, method, path, auth, body).await.0
+}
+
+/// Sends one raw HTTP/1.1 JSON request and returns its status code.
+async fn raw_http_json(
+    addr: &str,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: &[u8],
+) -> u16 {
+    raw_http_with_headers(
+        addr,
+        method,
+        path,
+        auth,
+        Some("Content-Type: application/json\r\n"),
+        body,
+    )
+    .await
+    .0
+}
+
+/// Sends one raw HTTP/1.1 request and returns `(status, headers, body)`.
+async fn raw_http_response(
+    addr: &str,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    raw_http_with_headers(addr, method, path, auth, None, body).await
+}
+
+async fn raw_http_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    extra_headers: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let auth_hdr = auth
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let extra = extra_headers.unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        s.write_all(body).await.unwrap();
+    }
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must contain header terminator");
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let headers: Vec<(String, String)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect();
+    let mut resp_body = raw[sep + 4..].to_vec();
+    if let Some((_, encoding)) = headers.iter().find(|(k, _)| k == "transfer-encoding")
+        && encoding.to_ascii_lowercase().contains("chunked")
+    {
+        // Axum uses Content-Length for the tested responses, but decode chunked bodies defensively.
+        let mut decoded = Vec::new();
+        let mut pos = 0;
+        loop {
+            let line_end = resp_body[pos..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .map(|i| pos + i)
+                .unwrap();
+            let size = usize::from_str_radix(
+                std::str::from_utf8(&resp_body[pos..line_end])
+                    .unwrap()
+                    .trim(),
+                16,
+            )
+            .unwrap();
+            pos = line_end + 2;
+            if size == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&resp_body[pos..pos + size]);
+            pos += size + 2;
+        }
+        resp_body = decoded;
+    }
+    (status, headers, resp_body)
+}
+
+fn test_chunk_manifest(data: &[u8]) -> (String, ChunkManifest) {
+    let hash = sha256_bytes(data);
+    let chunk_hashes = data
+        .chunks(BLOB_CHUNK_SIZE)
+        .enumerate()
+        .map(|(i, c)| chunk_hash(&hash, i, c))
+        .collect();
+    (
+        hash,
+        ChunkManifest {
+            size: data.len() as u64,
+            chunk_size: BLOB_CHUNK_SIZE,
+            chunk_hashes,
+        },
+    )
+}
+
+#[tokio::test]
+async fn chunked_blob_endpoints_authenticate_validate_resume_and_publish() {
+    let broker = TestBroker::start(None).await;
+    let (token, _) = broker.store.create_session("node-test");
+
+    // 2.5 MiB deterministic payload -> 3 chunks (1 MiB, 1 MiB, ~0.5 MiB).
+    let data: Vec<u8> = (0..(2 * BLOB_CHUNK_SIZE + 512 * 1024))
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+        .collect();
+    let (hash, manifest) = test_chunk_manifest(&data);
+    let manifest_json = serde_json::to_vec(&manifest).unwrap();
+    let bad_hash = "f".repeat(64);
+
+    // Bearer auth is enforced on every chunk endpoint before body decoding.
+    let auth_cases = [
+        (
+            "POST",
+            format!("/blobs/{hash}/manifest"),
+            manifest_json.as_slice(),
+        ),
+        ("GET", format!("/blobs/{hash}/manifest"), &[][..]),
+        ("PUT", format!("/blobs/{hash}/chunks/0"), &[0u8; 4][..]),
+        ("GET", format!("/blobs/{hash}/chunks/0"), &[][..]),
+        ("GET", format!("/blobs/{hash}/status"), &[][..]),
+        ("POST", format!("/blobs/{hash}/complete"), &[][..]),
+    ];
+    for (method, path, body) in &auth_cases {
+        assert_eq!(
+            raw_http(&broker.http_addr, method, path, None, body).await,
+            401,
+            "{method} {path} without token"
+        );
+        assert_eq!(
+            raw_http(&broker.http_addr, method, path, Some("wrong-token"), body).await,
+            401,
+            "{method} {path} with bad token"
+        );
+    }
+
+    // Invalid manifest shape rejected; valid manifest is idempotent; conflict returns 409.
+    assert_eq!(
+        raw_http_json(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{bad_hash}/manifest"),
+            Some(&token),
+            br#"{"size":1,"chunk_size":1,"chunk_hashes":["bad"]}"#
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        raw_http_json(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/manifest"),
+            Some(&token),
+            &manifest_json
+        )
+        .await,
+        201
+    );
+    assert_eq!(
+        raw_http_json(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/manifest"),
+            Some(&token),
+            &manifest_json
+        )
+        .await,
+        201
+    );
+    let mut conflicting = manifest.clone();
+    conflicting.size += 1;
+    assert_eq!(
+        raw_http_json(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/manifest"),
+            Some(&token),
+            &serde_json::to_vec(&conflicting).unwrap()
+        )
+        .await,
+        409
+    );
+
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/manifest"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<ChunkManifest>(&body).unwrap(),
+        manifest
+    );
+
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/status"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let upload_status: ChunkUploadStatus = serde_json::from_slice(&body).unwrap();
+    assert!(!upload_status.complete);
+    assert_eq!(upload_status.manifest, Some(manifest.clone()));
+    assert!(upload_status.received.is_empty());
+
+    // Invalid chunk index / length / hash rejected; premature complete rejected with 409.
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}/chunks/99"),
+            Some(&token),
+            &data[..16]
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}/chunks/0"),
+            Some(&token),
+            &data[..16]
+        )
+        .await,
+        400
+    );
+    let mut wrong = data[..BLOB_CHUNK_SIZE].to_vec();
+    wrong[0] ^= 0xFF;
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "PUT",
+            &format!("/blobs/{hash}/chunks/0"),
+            Some(&token),
+            &wrong
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/complete"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        409
+    );
+
+    // Upload chunk 0 twice (resume/idempotency), verify status and single-chunk GET.
+    for _ in 0..2 {
+        assert_eq!(
+            raw_http(
+                &broker.http_addr,
+                "PUT",
+                &format!("/blobs/{hash}/chunks/0"),
+                Some(&token),
+                &data[..BLOB_CHUNK_SIZE]
+            )
+            .await,
+            201
+        );
+    }
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/status"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<ChunkUploadStatus>(&body)
+            .unwrap()
+            .received,
+        vec![0]
+    );
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "GET",
+            &format!("/blobs/{hash}/chunks/1"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        404
+    );
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/chunks/0"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, data[..BLOB_CHUNK_SIZE]);
+
+    // Upload remaining chunks and atomically publish.
+    for (i, chunk) in data.chunks(BLOB_CHUNK_SIZE).enumerate().skip(1) {
+        assert_eq!(
+            raw_http(
+                &broker.http_addr,
+                "PUT",
+                &format!("/blobs/{hash}/chunks/{i}"),
+                Some(&token),
+                chunk
+            )
+            .await,
+            201
+        );
+    }
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/complete"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        201
+    );
+    // Idempotent publish and completed status
+    assert_eq!(
+        raw_http(
+            &broker.http_addr,
+            "POST",
+            &format!("/blobs/{hash}/complete"),
+            Some(&token),
+            &[]
+        )
+        .await,
+        201
+    );
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/status"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        serde_json::from_slice::<ChunkUploadStatus>(&body)
+            .unwrap()
+            .complete
+    );
+
+    // Streaming GET /blobs/{hash} advertises exact Content-Length and returns all bytes.
+    let (status, headers, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .map(|(_, v)| v.as_str()),
+        Some(data.len().to_string().as_str())
+    );
+    assert_eq!(body, data);
+    assert_eq!(sha256_bytes(&body), hash);
+
+    // Chunk GET still works after publication.
+    let (status, _, body) = raw_http_response(
+        &broker.http_addr,
+        "GET",
+        &format!("/blobs/{hash}/chunks/2"),
+        Some(&token),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, data[2 * BLOB_CHUNK_SIZE..]);
+}
+
+#[tokio::test]
+async fn large_multi_chunk_blob_syncs_between_peers_and_streams_via_session() {
+    let broker = TestBroker::start(None).await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_a = tempfile::tempdir().unwrap();
+    let state_b = tempfile::tempdir().unwrap();
+
+    let client_a = broker
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_a.path().join("folders.toml"),
+        )
+        .await;
+    let client_b = broker
+        .connect_client(
+            SigningKey::generate(&mut OsRng),
+            &state_b.path().join("folders.toml"),
+        )
+        .await;
+
+    let (token, folder_id, _) = client_a
+        .create_invite(
+            dir_a.path().to_path_buf(),
+            FolderAcl::ReadWrite,
+            600,
+            ConflictStrategy::ManualPrompt,
+        )
+        .await
+        .unwrap();
+    client_b
+        .redeem_invite(
+            &token,
+            dir_b.path().to_path_buf(),
+            ConflictStrategy::ManualPrompt,
+        )
+        .await
+        .unwrap();
+
+    // 3 MiB file written on A propagates via bounded chunked transfer and streaming download on B.
+    let payload: Vec<u8> = (0..(3 * BLOB_CHUNK_SIZE))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let hash = sha256_bytes(&payload);
+    let src = dir_a.path().join("large.bin");
+    fs::write(&src, &payload).unwrap();
+
+    let rev = client_a
+        .push_mutation_from_file(&folder_id, "large.bin", None, &src, 1_700_000_099)
+        .await
+        .unwrap();
+    assert_eq!(rev, 1);
+    assert!(broker.store.has_blob(&hash));
+
+    let expected = dir_b.path().join("large.bin");
+    wait_until("peer B receives streamed 3 MiB chunked blob", || {
+        fs::read(&expected).ok().as_deref() == Some(payload.as_slice())
+    })
+    .await;
+    assert!(
+        client_b
+            .echo_suppressor()
+            .check_and_consume(&folder_id, "large.bin", Some(&hash))
+    );
+
+    // Direct session file upload/download helpers use the same chunk pipeline.
+    let staged = state_b.path().join("direct-download.bin");
+    client_b
+        .download_blob_to_path(&hash, &staged)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), payload);
+    client_a.upload_blob_from_path(&hash, &src).await.unwrap();
 }

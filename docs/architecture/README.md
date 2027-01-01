@@ -48,10 +48,10 @@ When two machines are paired over TLS 1.3 (`wss://`), a normal edit looks like t
 
 1. You save `notes.md` on your desktop.
 2. `DirectoryWatcher` notices the change, waits out a short debounce window, and drops anything inside `.syncer_state` or your `ignore_patterns`.
-3. `daemon::pipeline` sees that the watched folder is paired with a `FolderID`, checks it isn't paused or `read-only`, hashes the file, and makes sure it isn't just an echo from a recent download.
-4. `ClientSession` uploads the raw file bytes to `https://<server>/blobs/<sha256>` using your session token, then sends a `Mutate` envelope over `wss://<server>/ws`.
+3. `daemon::pipeline` sees that the watched folder is paired with a `FolderID`, checks it isn't paused or `read-only`, streams the file through SHA-256 without buffering it, and makes sure it isn't just an echo from a recent download.
+4. `ClientSession` uploads the file as resumable 1 MiB chunks to `https://<server>/blobs/<sha256>/manifest`, `/chunks/{index}`, and `/complete` using your session token (verifying per-chunk and whole-file SHA-256), then sends a `Mutate` envelope over `wss://<server>/ws`.
 5. The broker checks your ACL and blob presence, bumps the folder's revision number, saves the op in its bounded log, and immediately sends `ServerAck` back to your desktop—never stalling just because another machine is asleep.
 6. Your desktop commits the new hash to its local `sled` DB (only after `ServerAck` arrives).
-7. The broker pushes `ForwardMutate` to every other online peer in that folder (never back to you). Your laptop downloads the blob, checks the SHA-256 and `base_hash`, records an echo-suppression entry, writes to a temp file under `.syncer_state/tmp/`, atomically renames it into place, updates its local `sled` hash, and replies `PeerAck`.
+7. The broker pushes `ForwardMutate` to every other online peer in that folder (never back to you). Your laptop streams `https://<server>/blobs/<sha256>` into a staging file, checks whole-file SHA-256 and `base_hash`, records an echo-suppression entry, writes to a temp file under `.syncer_state/tmp/`, atomically renames it into place, updates its local `sled` hash, and replies `PeerAck`.
 
 If your laptop was offline, it catches up automatically on reconnect—either replaying the missed ops from the broker's ring buffer or running a manifest reconciliation if it was gone long enough for the log to roll over.
