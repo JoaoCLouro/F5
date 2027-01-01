@@ -1306,6 +1306,15 @@ impl BrokerStore {
 
 /// Writes `bytes` to `path` via a same-directory temp file and atomic rename.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SyncerError> {
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(SyncerError::ValidationError(
+            "Refusing unsafe path for atomic write".into(),
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
