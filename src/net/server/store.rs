@@ -1092,31 +1092,32 @@ impl BrokerStore {
         let manifest = self
             .chunk_manifest(&safe_hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
-        let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
-            SyncerError::ValidationError(format!("Chunk index {index} out of range"))
+        let safe_index = resolve_manifest_chunk_index(&manifest, index)?;
+        let expected_len = manifest.expected_chunk_len(safe_index).ok_or_else(|| {
+            SyncerError::ValidationError(format!("Chunk index {safe_index} out of range"))
         })?;
         if bytes.len() != expected_len {
             return Err(SyncerError::ValidationError(format!(
-                "Chunk {index} length mismatch: expected {expected_len}, got {}",
+                "Chunk {safe_index} length mismatch: expected {expected_len}, got {}",
                 bytes.len()
             )));
         }
-        let expected_hash = &manifest.chunk_hashes[index];
-        let actual_hash = chunk_hash(&safe_hash, index, bytes);
+        let expected_hash = &manifest.chunk_hashes[safe_index];
+        let actual_hash = chunk_hash(&safe_hash, safe_index, bytes);
         if actual_hash != *expected_hash {
             return Err(SyncerError::HashError(format!(
-                "Chunk {index} hash mismatch: expected {expected_hash}, got {actual_hash}"
+                "Chunk {safe_index} hash mismatch: expected {expected_hash}, got {actual_hash}"
             )));
         }
 
         if self.has_blob(&safe_hash) {
             return Ok(());
         }
-        let path = self.chunk_path(&safe_hash, index)?;
+        let path = self.chunk_path(&safe_hash, safe_index)?;
         if path.exists() {
             // Verify the already-staged chunk; repair it atomically if it was corrupted.
             match fs::read(&path) {
-                Ok(staged) if chunk_hash(&safe_hash, index, &staged) == *expected_hash => {
+                Ok(staged) if chunk_hash(&safe_hash, safe_index, &staged) == *expected_hash => {
                     return Ok(());
                 }
                 _ => {}
@@ -1131,22 +1132,23 @@ impl BrokerStore {
         let manifest = self.chunk_manifest(&safe_hash)?.ok_or_else(|| {
             SyncerError::ValidationError("Blob and chunk manifest not found".into())
         })?;
-        let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
-            SyncerError::ValidationError(format!("Chunk index {index} out of range"))
+        let safe_index = resolve_manifest_chunk_index(&manifest, index)?;
+        let expected_len = manifest.expected_chunk_len(safe_index).ok_or_else(|| {
+            SyncerError::ValidationError(format!("Chunk index {safe_index} out of range"))
         })?;
-        let expected_hash = &manifest.chunk_hashes[index];
+        let expected_hash = &manifest.chunk_hashes[safe_index];
 
         let bytes = if let Some((path, _)) = self.blob_path(&safe_hash)? {
             use std::io::Seek;
             let mut file = File::open(path)?;
             file.seek(std::io::SeekFrom::Start(
-                (index as u64).saturating_mul(manifest.chunk_size as u64),
+                (safe_index as u64).saturating_mul(manifest.chunk_size as u64),
             ))?;
             let mut buf = vec![0u8; expected_len];
             file.read_exact(&mut buf)?;
             buf
         } else {
-            let path = self.chunk_path(&safe_hash, index)?;
+            let path = self.chunk_path(&safe_hash, safe_index)?;
             match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1154,10 +1156,10 @@ impl BrokerStore {
             }
         };
 
-        let actual_hash = chunk_hash(&safe_hash, index, &bytes);
+        let actual_hash = chunk_hash(&safe_hash, safe_index, &bytes);
         if actual_hash != *expected_hash {
             return Err(SyncerError::HashError(format!(
-                "Chunk {index} integrity check failed: expected {expected_hash}, got {actual_hash}"
+                "Chunk {safe_index} integrity check failed: expected {expected_hash}, got {actual_hash}"
             )));
         }
         Ok(Some(bytes))
@@ -1450,6 +1452,17 @@ fn canonical_sha256_hex(raw: &str) -> Result<String, SyncerError> {
         *slot = (hi << 4) | lo;
     }
     Ok(format_sha256_digest(digest))
+}
+
+/// Confirms `index` refers to a real entry in `manifest` and returns the
+/// manifest's own slot index instead of forwarding a caller-supplied value.
+fn resolve_manifest_chunk_index(
+    manifest: &ChunkManifest,
+    index: usize,
+) -> Result<usize, SyncerError> {
+    (0..manifest.chunk_hashes.len())
+        .position(|i| i == index)
+        .ok_or_else(|| SyncerError::ValidationError(format!("Chunk index {index} out of range")))
 }
 
 /// Decodes a single lowercase ASCII hex digit (`0-9`, `a-f`).
