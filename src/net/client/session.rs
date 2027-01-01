@@ -8,12 +8,12 @@
 use crate::config::identity::client_id_hex;
 use crate::error::SyncerError;
 use crate::protocol::sync::ConflictStrategy;
+use crate::protocol::wire::MAX_WIRE_FRAME_LEN;
 use crate::protocol::wire::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, FolderAcl, FolderSummary, LocalFolderState, ManifestEntry,
     MutationEnvelope, PROTOCOL_VERSION, PendingPairNotice, WireFrame, auth_signing_message,
     normalize_rel_path, wire_codec,
 };
-use crate::protocol::wire::MAX_WIRE_FRAME_LEN;
 use crate::protocol::{decode_wire_rkyv, encode_rkyv, encode_wire_rkyv};
 use crate::sync::apply::{EchoSuppressor, apply_mutation};
 use crate::sync::hash::{sha256_bytes, sha256_file};

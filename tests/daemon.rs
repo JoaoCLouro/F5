@@ -853,7 +853,10 @@ async fn client_init_does_not_expose_legacy_http_listener() {
     let cfg_path = h.cfg(&format!("client-{}.toml", client_addr.port()));
     std::fs::write(
         &cfg_path,
-        format!("role = \"client\"\n[client]\nport = {}\n", client_addr.port()),
+        format!(
+            "role = \"client\"\n[client]\nport = {}\n",
+            client_addr.port()
+        ),
     )
     .unwrap();
 
@@ -879,7 +882,10 @@ async fn server_init_starts_broker_http_surface_only() {
     let cfg_path = h.cfg(&format!("server-{}.toml", server_addr.port()));
     std::fs::write(
         &cfg_path,
-        format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
+        format!(
+            "role = \"server\"\n[server]\nport = {}\n",
+            server_addr.port()
+        ),
     )
     .unwrap();
 
@@ -898,7 +904,13 @@ async fn server_init_starts_broker_http_surface_only() {
     );
 
     // Legacy registration endpoints are removed.
-    for path in ["/users", "/clients/hash", "/quit/nope", "/send", "/protocol/info"] {
+    for path in [
+        "/users",
+        "/clients/hash",
+        "/quit/nope",
+        "/send",
+        "/protocol/info",
+    ] {
         let (status, _) = send_http_request(server_addr, "POST", path, b"x").await;
         assert!(
             status == 404 || status == 405,
@@ -936,14 +948,20 @@ async fn reinit_from_client_to_server_clears_watchers() {
     settle_watcher().await;
 
     std::fs::write(src_path.join("before.txt"), "synced\n").unwrap();
-    wait_until_async("initial client watch sync", || dst_path.join("before.txt").exists()).await;
+    wait_until_async("initial client watch sync", || {
+        dst_path.join("before.txt").exists()
+    })
+    .await;
 
     // Re-initialize the running daemon into server mode.
     let server_addr = free_local_addr();
     let server_cfg = write_toml_file(
         cfg_dir.path(),
         "server.toml",
-        &format!("role = \"server\"\n[server]\nport = {}\n", server_addr.port()),
+        &format!(
+            "role = \"server\"\n[server]\nport = {}\n",
+            server_addr.port()
+        ),
     );
     let msg = ok_msg(request(&mut c, &init_with_type(&server_cfg, Some("server"))).await);
     assert_eq!(msg, format!("Initialized server with {server_cfg}"));
@@ -1104,7 +1122,13 @@ async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", server_runtime.path())
         .env("IP_ADD", "127.0.0.1")
-        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", server_local_path.to_str().unwrap()])
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            server_local_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
@@ -1114,7 +1138,13 @@ async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
         .env("IP_ADD", "127.0.0.1")
-        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", client_local_path.to_str().unwrap()])
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            client_local_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -1128,7 +1158,13 @@ async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     assert_cmd::cargo::cargo_bin_cmd!("f5")
         .env("XDG_RUNTIME_DIR", client_runtime.path())
         .env("IP_ADD", "127.0.0.1")
-        .args(["init", "--config-path", shared_cfg_path.to_str().unwrap(), "--local-config", client_local_path.to_str().unwrap()])
+        .args([
+            "init",
+            "--config-path",
+            shared_cfg_path.to_str().unwrap(),
+            "--local-config",
+            client_local_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let second = f5::config::load_toml_config(&shared_cfg_path).unwrap();
@@ -1138,6 +1174,14 @@ async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     let (status, _) = send_http_request(server_addr, "POST", "/clients", b"x").await;
     assert!(status == 404 || status == 405);
 
-    assert_cmd::cargo::cargo_bin_cmd!("f5").env("XDG_RUNTIME_DIR", client_runtime.path()).arg("stop").assert().success();
-    assert_cmd::cargo::cargo_bin_cmd!("f5").env("XDG_RUNTIME_DIR", server_runtime.path()).arg("stop").assert().success();
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", client_runtime.path())
+        .arg("stop")
+        .assert()
+        .success();
+    assert_cmd::cargo::cargo_bin_cmd!("f5")
+        .env("XDG_RUNTIME_DIR", server_runtime.path())
+        .arg("stop")
+        .assert()
+        .success();
 }

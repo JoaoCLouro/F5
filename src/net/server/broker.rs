@@ -8,9 +8,8 @@
 use crate::config::identity::client_id_hex;
 use crate::net::server::store::{BrokerStore, now_secs};
 use crate::protocol::wire::{
-    MAX_WIRE_FRAME_LEN,
-    PROTOCOL_VERSION, PendingPairNotice, ProtocolErrorCode, WireFrame, auth_signing_message,
-    wire_codec,
+    MAX_WIRE_FRAME_LEN, PROTOCOL_VERSION, PendingPairNotice, ProtocolErrorCode, WireFrame,
+    auth_signing_message, wire_codec,
 };
 use crate::protocol::{decode_wire_rkyv, encode_wire_rkyv};
 use axum::extract::ws::{Message as WsMessage, WebSocket};

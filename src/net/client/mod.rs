@@ -1,8 +1,8 @@
 pub mod session;
 
 use crate::config::{
-    DEFAULT_SERVER_PORT, NodeRole, identity, load_local_config, load_toml_config,
-    resolve_bind_ip, resolve_client_key_path, resolve_or_create_client_user_hash, resolve_port,
+    DEFAULT_SERVER_PORT, NodeRole, identity, load_local_config, load_toml_config, resolve_bind_ip,
+    resolve_client_key_path, resolve_or_create_client_user_hash, resolve_port,
 };
 use crate::sync::STATE_DIR_NAME;
 use session::ClientSession;

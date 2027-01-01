@@ -1,6 +1,6 @@
+use crate::net::server::ServerState;
 use crate::net::server::broker::handle_ws_connection;
 use crate::net::server::store::BrokerStore;
-use crate::net::server::ServerState;
 use axum::{
     Router,
     body::Bytes,
@@ -81,12 +81,14 @@ pub async fn download_blob(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::server::ServerState;
-    use axum::{body::Body, http::{Request, StatusCode}};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -95,20 +97,39 @@ mod tests {
         let state = ServerState::default();
         let app = setup_routes_with_state(state.clone());
 
-        let root = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
+        let root = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(root.status(), StatusCode::OK);
         let body = root.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"f5 broker serving");
 
         // Blob endpoints require a valid session bearer token.
-        let put = app.clone().oneshot(
-            Request::builder().method("PUT").uri("/blobs/abc").body(Body::from("data")).unwrap()
-        ).await.unwrap();
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/blobs/abc")
+                    .body(Body::from("data"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(put.status(), StatusCode::UNAUTHORIZED);
 
-        let get = app.oneshot(
-            Request::builder().method("GET").uri("/blobs/abc").body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let get = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/blobs/abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(get.status(), StatusCode::UNAUTHORIZED);
     }
 }
