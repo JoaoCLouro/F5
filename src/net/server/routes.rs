@@ -141,12 +141,19 @@ pub async fn get_chunk_manifest(
     Ok(Json(manifest))
 }
 
+fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.as_bytes().iter().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Uploads one verified chunk of a resumable blob upload.
 pub async fn upload_chunk(
     State(broker): State<Arc<BrokerStore>>,
     Path((hash, index)): Path<(String, String)>,
     body: Bytes,
 ) -> StatusCode {
+    if !is_valid_sha256_hex(&hash) {
+        return StatusCode::BAD_REQUEST;
+    }
     let Ok(index) = index.parse::<usize>() else {
         return StatusCode::BAD_REQUEST;
     };
