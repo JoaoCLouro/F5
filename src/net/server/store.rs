@@ -1321,8 +1321,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SyncerError> {
     let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "blob".into());
+        .ok_or_else(|| SyncerError::ValidationError("Invalid target path".into()))?
+        .to_str()
+        .ok_or_else(|| SyncerError::ValidationError("Invalid target filename".into()))?;
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(SyncerError::ValidationError(
+            "Unsafe target filename".into(),
+        ));
+    }
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let result = (|| -> Result<(), SyncerError> {
         fs::write(&tmp, bytes)?;
