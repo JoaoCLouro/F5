@@ -173,7 +173,7 @@ To support binary files, large files, and safe concurrent edits across full-dupl
   1. `current_local_hash == new_hash`: **No-op** (file is already converged).
   2. `current_local_hash == base_hash`: **Safe Fast-Forward**—apply the payload and verify `sha256(result) == new_hash`.
   3. `current_local_hash != base_hash`: **Conflict Detected**—do not apply line offsets against mismatched base content. Route to the configured `ConflictStrategy` (`newer`, `source`, `dest`, or `manual`, which preserves both versions by writing a `.conflict-<origin_node_id>-<timestamp>` sibling file).
-* **Binary & Large-File Transport:** File contents are transferred as content-addressed chunks (or compressed blobs over authenticated HTTP/QUIC using `SessionToken`) keyed by SHA-256 / BLAKE3 hash. Line-level diffs are permitted only as an optional text optimization and must still pass `sha256(patched) == new_hash` before commit.
+* **Binary & Large-File Transport:** File contents are transferred as fixed-size 1 MiB chunks over bearer-authenticated HTTP/1.1 (HTTP or HTTPS with `Authorization: Bearer <SessionToken>`). The blob identity (`payload_ref` / `new_hash`) remains the whole-file SHA-256 (up to `MAX_BLOB_SIZE = 64 MiB`, at most `MAX_BLOB_CHUNKS = 64`); each chunk additionally carries a domain-separated digest `sha256("f5-blob-chunk-v1" || blob_hash || index_be_u64 || len_be_u64 || bytes)` bound to the whole-file hash, index, and length. See Section 6.3 for the upload/download sequence. Line-level diffs are permitted only as an optional local text optimization and must still pass `sha256(patched) == new_hash` before commit.
 
 ---
 
@@ -221,15 +221,27 @@ The v2.0.0 protocol logic (`protocol::wire`, `sync::apply`, `net::tls`, `net::se
 
 * `daemon::pipeline` routes watched batches targeting `folder://<folder_id>` (or `broker` / `wss://` / `https://` for a paired root) through `process_paired_batch`:
   1. Skips the batch when the folder is `paused` or `ReadOnly`.
-  2. Hashes each changed file (or `None` on deletion) and consumes matching `EchoSuppressor` records while keeping local `base_hash` metadata current.
+  2. Streams the file through `sha256_file()` (or `None` on deletion) without buffering content in RAM and consumes matching `EchoSuppressor` records while keeping local `base_hash` metadata current.
   3. Performs touch-only / no-op fast paths before uploading.
-  4. Uploads blobs and sends `ClientSession::push_mutation`, committing updated `FileMetaData` to the shared `sled` DB only after `ServerAck` succeeds.
-* `ClientSession::apply_and_ack` shares the daemon's `DashMap` DB cache (opened atomically via `Entry` in `sync::store::get_or_open_db`) so remote applies update `base_hash` immediately without racing the watcher debounce window.
+  4. Uploads chunks via `ClientSession::push_mutation_from_file` and sends the `Mutate` envelope, committing updated `FileMetaData` to the shared `sled` DB only after `ServerAck` succeeds.
+* `ClientSession::apply_and_ack` streams the downloaded blob into a staging file, verifies whole-file SHA-256, applies through `sync::apply::apply_mutation_from_file()`, and shares the daemon's `DashMap` DB cache (opened atomically via `Entry` in `sync::store::get_or_open_db`) so remote applies update `base_hash` immediately without racing the watcher debounce window.
 
-### 6.3 Additional Planned Hardening & Features
+### 6.3 Streaming / Fixed-Size Chunked Blob Transfers (Implemented)
+
+Every `/blobs/*` route enforces `Authorization: Bearer <session_token>` via middleware before body extraction. All blob hashing, staging, assembly, upload, and downloads use bounded buffers (64 KiB copy/stream buffers, 1 MiB chunk buffers) so neither client nor broker loads a whole blob into memory:
+
+1. **Manifest:** `POST /blobs/{hash}/manifest` supplies `ChunkManifest { size, chunk_size = 1048576, chunk_hashes }` computed by `sync::hash::hash_file_chunks` (whole-file SHA-256 plus domain-separated `chunk_hash` per chunk). Stored atomically under `blobs/.pending/{hash}/manifest.json`; identical re-declarations are idempotent, conflicting manifests return `409`, malformed manifests return `400`. `GET /blobs/{hash}/manifest` returns the pending or published manifest.
+2. **Resume:** `GET /blobs/{hash}/status` returns `ChunkUploadStatus { complete, manifest, received }` so clients skip chunks already staged. Completed blobs report `complete: true`.
+3. **Chunk transfer:** `PUT /blobs/{hash}/chunks/{index}` verifies exact chunk length and `chunk_hash`, then atomically writes `blobs/.pending/{hash}/chunk-{index:06}`. Re-uploads are idempotent and corrupt staged chunks are repaired. `GET /blobs/{hash}/chunks/{index}` reads and verifies a single chunk from pending or published blobs.
+4. **Atomic publish:** `POST /blobs/{hash}/complete` streams all staged chunks into a temporary file, verifies `sha256(assembled) == hash`, atomically renames it to `blobs/{hash}`, and removes the pending directory. Incomplete uploads return `409`; hash mismatches return `400`; no partial blob is ever visible to `Mutate` precondition checks or downloads.
+5. **Streaming download:** `GET /blobs/{hash}` streams the published file with an explicit `Content-Length`. Clients parse `Content-Length` or chunked HTTP bodies in 64 KiB reads and verify whole-file SHA-256 while writing to a local staging file before applying.
+6. **Cleanup:** Pending uploads older than `DEFAULT_SESSION_TTL_SECS` (24 h) are swept on store open and on a throttled 60-second interval when new manifests arrive.
+
+`PUT /blobs/{hash}` (whole-blob upload) is retained for small/legacy callers; the daemon and `ClientSession` use the chunk pipeline for all content.
+
+### 6.4 Additional Planned Hardening & Features
 
 * **Automatic Reconnect & Heartbeat Timeout:** Wrap `ClientSession` in a supervisor with jittered exponential backoff and dead-peer timeout detection on missed `Ping`/`Pong` frames.
 * **Replay-Window & Abuse Controls:** Enforce bounded skew on `server_timestamp` during handshake, per-node rate limiting, and session token revocation on `Unpair`/disconnect.
-* **Streaming / Chunked Blob Transfers:** Replace whole-file buffered HTTP transfers (`MAX_BLOB_SIZE = 64 MiB`) with streaming bodies and content-addressed fixed-size chunks (1–4 MiB) for large files, resumable transfers, and deduplication.
 * **Optional E2EE & Signed Mutation Headers (Section 5.1):** Add `x25519-dalek` and `chacha20poly1305` for client-side folder encryption and Ed25519 signatures over `(folder_id, rel_path, new_hash, rev)`.
 * **Conflict Edge Cases & Server-Side Audit:** Handle remote-delete vs. local-modify explicitly under `ManualPrompt`, and add optional server-side `base_hash` optimistic concurrency tracking / audit history.

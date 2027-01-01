@@ -22,7 +22,7 @@ Holds only machine-specific fields (`role` / `type`, optional `port`, and privat
 - **Role:** `--type` / `TYPE` → local override TOML → shared TOML `role` → process `TYPE` env var.
 - **Port:** `CLIENT_PORT` / `SERVER_PORT` → local override `port` → shared TOML `port` → default (`3000` / `8080`).
 - **Bind IP:** `IP_ADD` → `local_ip_address::local_ip()` → previously saved IP in shared TOML.
-- On `init`, the server writes `[server].ip` and `[server].port` atomically to the shared TOML. The client persists `[client].ip`, `[client].port`, and its deterministic `[client].user_hash`, best-effort registers via `POST /clients`, and connects its persistent broker session if `[server].ip` is configured.
+- On `init`, the server writes `[server].ip` and `[server].port` atomically to the shared TOML. The client persists `[client].ip`, `[client].port`, and its deterministic `[client].user_hash`, and connects its persistent broker session if `[server].ip` is configured.
 
 ## 2. Node Identity ([identity.rs](../../src/config/identity.rs))
 
@@ -40,48 +40,53 @@ All TLS acceptors and client connectors are built strictly for **TLS 1.3** using
   - `serve_axum_tls()` serves **both** the control WebSocket (`wss://<server>:<port>/ws`) and content-addressed blob transfers (`https://<server>:<port>/blobs/{hash}`) over that single port.
   - Clients trust the server's CA certificate via `[client].tls_ca_path` (or bundled Mozilla `webpki-roots` for public CA certificates) and refuse untrusted certificates or plaintext downgrades.
 - **When TLS paths are omitted (backwards-compatible dev/test mode):**
-  - The server exposes plaintext HTTP on `server.port` plus a length-delimited `rkyv` TCP broker listener on `server.protocol_port` (defaults to `port + 1`, discoverable via `GET /protocol/info`).
+  - The server exposes plaintext HTTP on `server.port` plus a length-delimited `rkyv` TCP broker listener on `server.protocol_port` (defaults to `port + 1`, configured via `[server].protocol_port`).
 
 ## 4. Server Node ([src/net/server/](../../src/net/server/mod.rs))
 
 The server combines three focused modules:
 
-- **[store.rs](../../src/net/server/store.rs)** (`BrokerStore`): Durable `sled` persistence for nodes, folders, ACLs, bounded op-logs, manifests, invites, and pending requests; in-memory session tokens, discoverability windows, and live peer channels; atomic SHA-256-verified blob storage on disk.
+- **[store.rs](../../src/net/server/store.rs)** (`BrokerStore`): Durable `sled` persistence for nodes, folders, ACLs, bounded op-logs, manifests, invites, and pending requests; in-memory session tokens, discoverability windows, and live peer channels; atomic SHA-256-verified blob storage and resumable fixed-size chunk staging (`blobs/.pending/{hash}/`) with stale upload GC.
 - **[broker.rs](../../src/net/server/broker.rs)**: Handles both WebSocket (`handle_ws_connection`) and TCP (`serve_broker`) streams through one shared `FrameConn` enum—Ed25519 challenge-response handshake, `Ping`/`Pong` heartbeats, Mode A/B pairing, `Unpair`, immediate `ServerAck`, relay-layer echo prevention, directional ACL enforcement (`ReadWrite`, `ReadOnly`, `WriteOnly`), `needs_sync` tracking, fast op-log replay, and manifest reconciliation.
 - **[routes.rs](../../src/net/server/routes.rs)**:
-  - **v2.0.0 routes:**
-    - `GET /ws` — Upgrades to the bidirectional broker WebSocket stream (`wss://<server>/ws`).
-    - `GET /protocol/info` — Returns the broker protocol port (plaintext fallback discovery).
-    - `PUT /blobs/{hash}` — Bearer-authenticated content-addressed upload (verifies SHA-256, rejects >64 MiB and invalid hashes).
-    - `GET /blobs/{hash}` — Bearer-authenticated content-addressed download (`401` if unauthenticated, `404` if missing, `400` if invalid hash format).
-  - **Legacy HTTP routes (kept for compatibility):**
-    - `GET /` — Health check (`"Server serving"`).
-    - `POST /users`, `POST /clients`, `GET /clients/{hash}`, `POST /quit/{hash}`, `POST /send` (`501 Not Implemented`).
+  - `GET /` — Health check (`"f5 broker serving"`).
+  - `GET /ws` — Upgrades to the bidirectional broker WebSocket stream (`wss://<server>/ws`).
+  - Bearer session-token middleware protects every route under `/blobs/*` (including extractor failures, so malformed bodies cannot bypass auth):
+    - `POST /blobs/{hash}/manifest` — Declares (idempotently) or checks a `ChunkManifest` for a resumable chunked upload; `409` on conflicting manifest.
+    - `GET /blobs/{hash}/manifest` — Returns the manifest of a pending or published blob.
+    - `PUT /blobs/{hash}/chunks/{index}` — Uploads one 1 MiB (or shorter final) chunk; verifies exact length and domain-separated chunk digest; idempotent/resumable.
+    - `GET /blobs/{hash}/chunks/{index}` — Reads and verifies a single chunk from a pending or published blob.
+    - `GET /blobs/{hash}/status` — Returns `ChunkUploadStatus` (`complete` flag and received chunk indices for resume).
+    - `POST /blobs/{hash}/complete` — Streams all chunks into a temp file, verifies whole-file SHA-256, and atomically publishes the blob; cleans up pending files.
+    - `PUT /blobs/{hash}` — Whole-blob upload for small/legacy clients (verifies SHA-256, rejects >64 MiB and invalid hashes).
+    - `GET /blobs/{hash}` — Streaming download with explicit `Content-Length` (`401` if unauthenticated, `404` if missing, `400` if invalid hash format).
+
+  All legacy registration endpoints (`/protocol/info`, `/load`, `/send`, `/users`, `/clients*`, `/quit/*`) have been removed.
 
 ## 5. Client Node ([src/net/client/](../../src/net/client/mod.rs))
 
 - **[session.rs](../../src/net/client/session.rs)** (`ClientSession`):
-  - Connects via `connect_wss()` (TLS 1.3 WebSocket + HTTPS blobs) or `connect()` (plaintext TCP + HTTP blobs) behind unified `ClientTransport` and `BlobTransport` enums.
+  - Connects via `connect_wss()` (TLS 1.3 WebSocket + HTTPS blobs) or `connect()` (plaintext TCP + HTTP blobs) behind unified `ClientTransport` and `BlobTransport`/`BlobStream` enums.
   - Completes the Ed25519 handshake, keeps the connection alive with heartbeats, and automatically sends `Resume` for any known unpaused folders whose server revision moved ahead while offline.
   - Holds a `Weak<SessionInner>` in the IO loop task so dropping the last `ClientSession` cleanly closes the socket and stops heartbeats without leaking tasks.
-  - Serializes request-reply RPCs (`create_invite`, `redeem_invite`, `set_discoverable`, `pair_request`, `list_pending`, `approve_pair`, `reject_pair`, `unpair_folder`, `push_mutation`) with `rpc_lock` while letting unsolicited pushes (`ForwardMutate`, `PendingNotice`, `MissedOps`, `RequireManifestReconcile`, `ReconcilePlanReady`) flow independently.
-  - Applies incoming remote updates through `sync::apply::apply_mutation()`, updates the shared `sled` DB cache, records echo suppression entries, and replies `PeerAck`.
-- **[routes.rs](../../src/net/client/routes.rs)**: Retains the legacy `POST /load` and `POST /send` Axum endpoints for backwards compatibility.
+  - Serializes request-reply RPCs (`create_invite`, `redeem_invite`, `set_discoverable`, `pair_request`, `list_pending`, `approve_pair`, `reject_pair`, `unpair_folder`, `push_mutation`, `push_mutation_from_file`) with `rpc_lock` while letting unsolicited pushes (`ForwardMutate`, `PendingNotice`, `MissedOps`, `RequireManifestReconcile`, `ReconcilePlanReady`) flow independently.
+  - Uploads content via resumable 1 MiB chunks from either byte slices (`push_mutation`, `upload_blob`) or files (`push_mutation_from_file`, `upload_blob_from_path`), computing whole-file SHA-256 and domain-separated per-chunk hashes with bounded memory.
+  - Streams downloads with `Content-Length`/chunked HTTP body parsing into a local staging file (`stage_remote_blob`, `download_blob_to_path`), verifies whole-file SHA-256 before applying, then applies via `sync::apply::apply_mutation_from_file()` with atomic stage-and-rename, updates the shared `sled` DB cache, records echo suppression entries, and replies `PeerAck`.
 
 ## 6. Running the Test Suite
 
-The repo now has **94 passing tests** across six targets:
+The repo has **96 passing tests** across seven targets:
 
 | Target | Tests | What It Covers | Command |
 |---|---|---|---|
-| Library unit tests | 42 | `protocol` (`rkyv`, wire normalization, invites), `config` & Ed25519 identity, `net::tls` (TLS 1.3 certs & validation), `net::server::store` (TOFU, invites, op-log eviction), `net` routers, `sync` (`apply`, `diff`, `hash`, `reconcile`, `transport`), `daemon::pipeline::process_paired_batch` | `cargo test --lib` |
+| Library unit tests | 42 | `protocol` (`rkyv`, wire normalization, invites, chunk manifest types), `config` & Ed25519 identity, `net::tls` (TLS 1.3 certs & validation), `net::server::store` (TOFU, invites, op-log eviction, chunked upload/resume/GC), `net` routers (bearer auth), `sync` (`apply`, `diff`, `hash`, `reconcile`, `transport`), `daemon::pipeline::process_paired_batch` | `cargo test --lib` |
 | CLI binary tests | 8 | Process bootstrap, `$XDG_RUNTIME_DIR`, mode `0700` fallback dir validation, lock contention, `SIGTERM` cleanup | `cargo test --test cli_bin` |
 | Daemon integration tests | 27 | UDS framing, lock races, mode switching, local/HTTP watching, shared TOML IP/hash re-attachment | `cargo test --test daemon` |
-| Protocol integration tests | 10 | Handshake failure modes (`Unauthenticated`, `InvalidHandshake`, `Unauthorized`, `KeyMismatch`), Mode A/B pairing, `ReadOnly`/`WriteOnly` ACLs, 3-peer fan-out, fast op-log replay, evicted-log manifest reconcile, conflict siblings, path traversal rejection, blob HTTP auth/validation | `cargo test --test protocol` |
+| Protocol integration tests | 12 | Handshake failure modes (`Unauthenticated`, `InvalidHandshake`, `Unauthorized`, `KeyMismatch`), Mode A/B pairing, `ReadOnly`/`WriteOnly` ACLs, 3-peer fan-out, fast op-log replay, evicted-log manifest reconcile, conflict siblings, path traversal rejection, blob HTTP auth/validation, chunk endpoint validation/resume/publish, 3 MiB multi-chunk peer sync | `cargo test --test protocol` |
 | CLI + multi-daemon test | 1 | Spawns real server and two client daemons exercising `status`, `pair`, `discover`, `pause`, `resume`, `unpair`, and `stop` | `cargo test --test integrations` |
-| TLS 1.3 & live watcher tests | 2 | Single-port `wss://` + `https://` sync, untrusted CA and plaintext downgrade rejection, live 3-daemon bidirectional watcher sync over `wss://` | `cargo test --test tls_and_watcher` |
+| TLS 1.3 & live watcher tests | 2 | Single-port `wss://` + `https://` sync (including multi-chunk TLS blob transfers), untrusted CA and plaintext downgrade rejection, live 3-daemon bidirectional watcher sync over `wss://` | `cargo test --test tls_and_watcher` |
 | Real-world usage tests | 4 | Full Desktop/Laptop daily project sync (nested + binary + ignores), laptop offline/reconnect catch-up, read-only backup + pause/resume, clean unpair | `cargo test --test usage` |
 
-Run everything at once with `cargo test`.
+Run everything at once with `cargo nextest run` (or `cargo test`).
 
 > **Sandbox note:** A few tests in [tests/daemon.rs](../../tests/daemon.rs) call `local_ip_address::local_ip()`, which queries Linux netlink sockets. If you run inside a restricted sandbox that blocks netlink, run `cargo test` outside the sandbox to exercise those tests.

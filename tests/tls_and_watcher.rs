@@ -188,6 +188,38 @@ async fn wss_single_port_pairing_binary_sync_and_untrusted_ca_rejection() {
         Some(&sha256_bytes(payload))
     ));
 
+    // Multi-chunk blob over HTTPS (> 1 MiB) exercises streaming chunk upload/download on TLS.
+    let big_payload: Vec<u8> = (0..(2 * f5::protocol::wire::BLOB_CHUNK_SIZE + 17))
+        .map(|i| (i.wrapping_mul(17) ^ (i >> 6)) as u8)
+        .collect();
+    let big_src = dir_a.path().join("secure/large.bin");
+    fs::create_dir_all(big_src.parent().unwrap()).unwrap();
+    fs::write(&big_src, &big_payload).unwrap();
+    let big_hash = sha256_bytes(&big_payload);
+    assert_eq!(
+        client_a
+            .push_mutation_from_file(
+                &folder_id,
+                "secure/large.bin",
+                None,
+                &big_src,
+                1_700_000_011
+            )
+            .await
+            .unwrap(),
+        2
+    );
+    let big_dst = dir_b.path().join("secure/large.bin");
+    wait_until("peer B receives multi-chunk blob over WSS + HTTPS", || {
+        fs::read(&big_dst).ok().as_deref() == Some(big_payload.as_slice())
+    })
+    .await;
+    assert!(client_b.echo_suppressor().check_and_consume(
+        &folder_id,
+        "secure/large.bin",
+        Some(&big_hash)
+    ));
+
     server_task.abort();
 }
 

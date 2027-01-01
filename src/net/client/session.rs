@@ -8,15 +8,18 @@
 use crate::config::identity::client_id_hex;
 use crate::error::SyncerError;
 use crate::protocol::sync::ConflictStrategy;
-use crate::protocol::wire::MAX_WIRE_FRAME_LEN;
 use crate::protocol::wire::{
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, FolderAcl, FolderSummary, LocalFolderState, ManifestEntry,
-    MutationEnvelope, PROTOCOL_VERSION, PendingPairNotice, WireFrame, auth_signing_message,
-    normalize_rel_path, wire_codec,
+    BLOB_CHUNK_SIZE, ChunkManifest, ChunkUploadStatus, DEFAULT_HEARTBEAT_INTERVAL_SECS, FolderAcl,
+    FolderSummary, LocalFolderState, MAX_BLOB_CHUNKS, MAX_BLOB_SIZE, MAX_WIRE_FRAME_LEN,
+    ManifestEntry, MutationEnvelope, PROTOCOL_VERSION, PendingPairNotice, WireFrame,
+    auth_signing_message, normalize_rel_path, wire_codec,
 };
 use crate::protocol::{decode_wire_rkyv, encode_rkyv, encode_wire_rkyv};
-use crate::sync::apply::{EchoSuppressor, apply_mutation};
-use crate::sync::hash::{sha256_bytes, sha256_file};
+use crate::sync::apply::{EchoSuppressor, apply_mutation_from_file};
+use crate::sync::hash::{
+    chunk_hash, format_sha256_digest, hash_file_chunks, hash_reader_chunks, sha256_bytes,
+    sha256_file,
+};
 use crate::sync::should_ignore_path;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -24,15 +27,20 @@ use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use std::fs;
+use serde::de::DeserializeOwned;
+use sha2::Digest;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -131,69 +139,255 @@ enum BlobTransport {
     },
 }
 
-impl BlobTransport {
-    /// Uploads bytes to `PUT /blobs/{hash}` authenticated with a bearer session token.
-    async fn put(&self, hash: &str, bearer_token: &str, payload: &[u8]) -> Result<(), SyncerError> {
-        match self {
-            BlobTransport::Http { authority } => {
-                let mut stream = TcpStream::connect(authority).await.map_err(|e| {
-                    SyncerError::Communication(format!("Failed to connect for blob upload: {e}"))
-                })?;
-                blob_put_on_stream(&mut stream, authority, hash, bearer_token, payload).await
-            }
-            BlobTransport::Https {
-                authority,
-                server_name,
-                connector,
-            } => {
-                let tcp = TcpStream::connect(authority).await.map_err(|e| {
-                    SyncerError::Communication(format!(
-                        "Failed to connect for TLS blob upload: {e}"
-                    ))
-                })?;
-                let mut tls = connector
-                    .connect(server_name.clone(), tcp)
-                    .await
-                    .map_err(|e| {
-                        SyncerError::Communication(format!("TLS handshake failed: {e}"))
-                    })?;
-                blob_put_on_stream(&mut tls, authority, hash, bearer_token, payload).await
-            }
-        }
-    }
+/// Unified async byte stream for HTTP/1.1 or TLS 1.3 HTTPS blob requests.
+enum BlobStream {
+    Http(TcpStream),
+    Https(Box<TlsStream<TcpStream>>),
+}
 
-    /// Downloads bytes from `GET /blobs/{hash}` with bearer auth and verifies SHA-256.
-    async fn get(&self, hash: &str, bearer_token: &str) -> Result<Vec<u8>, SyncerError> {
-        match self {
-            BlobTransport::Http { authority } => {
-                let mut stream = TcpStream::connect(authority).await.map_err(|e| {
-                    SyncerError::Communication(format!("Failed to connect for blob download: {e}"))
-                })?;
-                blob_get_on_stream(&mut stream, authority, hash, bearer_token).await
-            }
-            BlobTransport::Https {
-                authority,
-                server_name,
-                connector,
-            } => {
-                let tcp = TcpStream::connect(authority).await.map_err(|e| {
-                    SyncerError::Communication(format!(
-                        "Failed to connect for TLS blob download: {e}"
-                    ))
-                })?;
-                let mut tls = connector
-                    .connect(server_name.clone(), tcp)
-                    .await
-                    .map_err(|e| {
-                        SyncerError::Communication(format!("TLS handshake failed: {e}"))
-                    })?;
-                blob_get_on_stream(&mut tls, authority, hash, bearer_token).await
-            }
+impl AsyncRead for BlobStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BlobStream::Http(s) => Pin::new(s).poll_read(cx, buf),
+            BlobStream::Https(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
 
+impl AsyncWrite for BlobStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            BlobStream::Http(s) => Pin::new(s).poll_write(cx, buf),
+            BlobStream::Https(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BlobStream::Http(s) => Pin::new(s).poll_flush(cx),
+            BlobStream::Https(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BlobStream::Http(s) => Pin::new(s).poll_shutdown(cx),
+            BlobStream::Https(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Parsed HTTP/1.1 response head for streaming body consumption.
+struct HttpResponseHead {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+}
+
+impl BlobTransport {
+    /// Opens a fresh HTTP or HTTPS connection for one bearer-authenticated request.
+    async fn connect(&self) -> Result<BlobStream, SyncerError> {
+        match self {
+            BlobTransport::Http { authority } => {
+                let stream = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!("Failed to connect for blob transfer: {e}"))
+                })?;
+                Ok(BlobStream::Http(stream))
+            }
+            BlobTransport::Https {
+                authority,
+                server_name,
+                connector,
+            } => {
+                let tcp = TcpStream::connect(authority).await.map_err(|e| {
+                    SyncerError::Communication(format!(
+                        "Failed to connect for TLS blob transfer: {e}"
+                    ))
+                })?;
+                let tls = connector
+                    .connect(server_name.clone(), tcp)
+                    .await
+                    .map_err(|e| {
+                        SyncerError::Communication(format!("TLS handshake failed: {e}"))
+                    })?;
+                Ok(BlobStream::Https(Box::new(tls)))
+            }
+        }
+    }
+
+    /// Sends one bearer-authenticated HTTP/1.1 request and returns its response head.
+    async fn request(
+        &self,
+        bearer_token: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(BlobStream, HttpResponseHead), SyncerError> {
+        let mut stream = self.connect().await?;
+        let head = send_http_request(
+            &mut stream,
+            self.authority(),
+            bearer_token,
+            method,
+            path,
+            body,
+            extra_headers,
+        )
+        .await?;
+        Ok((stream, head))
+    }
+
+    fn authority(&self) -> &str {
+        match self {
+            BlobTransport::Http { authority } | BlobTransport::Https { authority, .. } => authority,
+        }
+    }
+
+    /// Streams `GET /blobs/{hash}` into `writer`, verifying whole-file SHA-256 on the fly.
+    /// Returns `(byte_count, computed_sha256)`.
+    async fn get_to_writer<W: AsyncWrite + Unpin>(
+        &self,
+        hash: &str,
+        bearer_token: &str,
+        writer: &mut W,
+    ) -> Result<(u64, String), SyncerError> {
+        let (mut stream, head) = self
+            .request(bearer_token, "GET", &format!("/blobs/{hash}"), None, &[])
+            .await?;
+        ensure_status(&head, &[200], &format!("Blob download {hash}"))?;
+        let mut hasher = sha2::Sha256::new();
+        let size = stream_http_body(&mut stream, &head, writer, Some(&mut hasher)).await?;
+        writer.flush().await?;
+        Ok((size, format_sha256_digest(hasher.finalize())))
+    }
+
+    /// Downloads a blob into a byte vector with bounded `MAX_BLOB_SIZE` memory.
+    async fn get(&self, hash: &str, bearer_token: &str) -> Result<Vec<u8>, SyncerError> {
+        let mut out = Vec::new();
+        let (_, actual) = self.get_to_writer(hash, bearer_token, &mut out).await?;
+        if actual != hash {
+            return Err(SyncerError::HashError(format!(
+                "Downloaded blob {hash} failed integrity check (got {actual})"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Performs a resumable, idempotent chunked upload from any seekable reader.
+    /// Each chunk is verified locally and remotely before the whole-file SHA-256 is checked
+    /// at atomic publish time.
+    async fn upload_chunks<R: Read + Seek + Send + 'static>(
+        &self,
+        hash: &str,
+        manifest: &ChunkManifest,
+        mut reader: R,
+        bearer_token: &str,
+    ) -> Result<(), SyncerError> {
+        if manifest.chunk_hashes.len() > MAX_BLOB_CHUNKS {
+            return Err(SyncerError::ValidationError("Too many blob chunks".into()));
+        }
+
+        // 1. Skip uploads entirely when the blob is already published.
+        let status_path = format!("/blobs/{hash}/status");
+        let (mut stream, head) = self
+            .request(bearer_token, "GET", &status_path, None, &[])
+            .await?;
+        if head.status == 200 {
+            let status: ChunkUploadStatus = read_json_body(&mut stream, &head).await?;
+            if status.complete {
+                return Ok(());
+            }
+        } else if head.status != 404 {
+            ensure_status(&head, &[200, 404], "Blob status check")?;
+        }
+
+        // 2. Declare the manifest (idempotent; conflicts with a different manifest return 409).
+        let manifest_json = serde_json::to_vec(manifest)
+            .map_err(|e| SyncerError::Communication(format!("Invalid chunk manifest: {e}")))?;
+        let (_, head) = self
+            .request(
+                bearer_token,
+                "POST",
+                &format!("/blobs/{hash}/manifest"),
+                Some(&manifest_json),
+                &[("Content-Type", "application/json")],
+            )
+            .await?;
+        ensure_status(&head, &[200, 201], "Chunk manifest upload")?;
+
+        // 3. Ask the server which chunks are already staged and upload only the missing ones.
+        let (mut stream, head) = self
+            .request(bearer_token, "GET", &status_path, None, &[])
+            .await?;
+        ensure_status(&head, &[200], "Chunk status check")?;
+        let status: ChunkUploadStatus = read_json_body(&mut stream, &head).await?;
+        let received: std::collections::HashSet<usize> = status.received.into_iter().collect();
+
+        for index in 0..manifest.chunk_hashes.len() {
+            if received.contains(&index) {
+                continue;
+            }
+            let len = manifest
+                .expected_chunk_len(index)
+                .ok_or_else(|| SyncerError::ValidationError("Invalid chunk length".into()))?;
+            let offset = (index as u64).saturating_mul(BLOB_CHUNK_SIZE as u64);
+            let (returned_reader, chunk) = tokio::task::spawn_blocking(move || {
+                reader.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf)?;
+                Ok::<(R, Vec<u8>), SyncerError>((reader, buf))
+            })
+            .await
+            .map_err(|e| SyncerError::Communication(format!("Chunk read panicked: {e}")))??;
+            reader = returned_reader;
+
+            let actual = chunk_hash(hash, index, &chunk);
+            if actual != manifest.chunk_hashes[index] {
+                return Err(SyncerError::HashError(format!(
+                    "Local chunk {index} hash mismatch: expected {}, got {actual}",
+                    manifest.chunk_hashes[index]
+                )));
+            }
+            let (_, head) = self
+                .request(
+                    bearer_token,
+                    "PUT",
+                    &format!("/blobs/{hash}/chunks/{index}"),
+                    Some(&chunk),
+                    &[("Content-Type", "application/octet-stream")],
+                )
+                .await?;
+            ensure_status(&head, &[200, 201], &format!("Chunk {index} upload"))?;
+        }
+
+        // 4. Atomically publish after whole-file SHA-256 verification on the broker.
+        let (mut stream, head) = self
+            .request(
+                bearer_token,
+                "POST",
+                &format!("/blobs/{hash}/complete"),
+                None,
+                &[],
+            )
+            .await?;
+        ensure_status(&head, &[200, 201], "Chunked blob publish")?;
+        // Drain the small response body before returning the connection.
+        let _ = stream_http_body(&mut stream, &head, &mut Vec::new(), None).await;
+        Ok(())
+    }
+}
+
 static OP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Handle to an authenticated client protocol session with a broker server.
@@ -683,8 +877,9 @@ impl ClientSession {
         }
     }
 
-    /// Uploads content-addressed bytes (if `new_hash` is present) and sends a preconditioned
-    /// `MutationEnvelope`, returning the assigned server revision from `ServerAck`.
+    /// Uploads content-addressed bytes (if `new_bytes` is present) via bounded chunked
+    /// transfers and sends a preconditioned `MutationEnvelope`, returning the assigned
+    /// server revision from `ServerAck`.
     pub async fn push_mutation(
         &self,
         folder_id: &str,
@@ -693,16 +888,77 @@ impl ClientSession {
         new_bytes: Option<&[u8]>,
         modified_time: u64,
     ) -> Result<u64, SyncerError> {
-        let norm_rel = normalize_rel_path(rel_path).map_err(SyncerError::ValidationError)?;
-        let (new_hash, size, payload_ref) = match new_bytes {
+        let (new_hash, size) = match new_bytes {
             Some(bytes) => {
                 let hash = sha256_bytes(bytes);
-                self.upload_blob(&hash, bytes).await?;
-                (Some(hash.clone()), bytes.len() as u64, Some(hash))
+                let manifest =
+                    hash_reader_chunks(&mut std::io::Cursor::new(bytes), bytes.len() as u64)?;
+                if manifest.0 != hash {
+                    return Err(SyncerError::HashError("Computed blob hash mismatch".into()));
+                }
+                let manifest = ChunkManifest {
+                    size: manifest.2,
+                    chunk_size: BLOB_CHUNK_SIZE,
+                    chunk_hashes: manifest.1,
+                };
+                self.upload_blob_chunks(&hash, manifest, std::io::Cursor::new(bytes.to_vec()))
+                    .await?;
+                (Some(hash), bytes.len() as u64)
             }
-            None => (None, 0, None),
+            None => (None, 0),
         };
+        self.commit_mutation(
+            folder_id,
+            rel_path,
+            base_hash,
+            new_hash,
+            size,
+            modified_time,
+        )
+        .await
+    }
 
+    /// File-backed variant of [`push_mutation`] that streams the file from disk in
+    /// fixed-size chunks without loading it into memory.
+    pub async fn push_mutation_from_file(
+        &self,
+        folder_id: &str,
+        rel_path: &str,
+        base_hash: Option<String>,
+        path: &Path,
+        modified_time: u64,
+    ) -> Result<u64, SyncerError> {
+        let (hash, chunk_hashes, size) = hash_file_chunks(path)?;
+        let manifest = ChunkManifest {
+            size,
+            chunk_size: BLOB_CHUNK_SIZE,
+            chunk_hashes,
+        };
+        let file = File::open(path)?;
+        self.upload_blob_chunks(&hash, manifest, file).await?;
+        self.commit_mutation(
+            folder_id,
+            rel_path,
+            base_hash,
+            Some(hash),
+            size,
+            modified_time,
+        )
+        .await
+    }
+
+    /// Sends the preconditioned `MutationEnvelope` after the blob has been published.
+    async fn commit_mutation(
+        &self,
+        folder_id: &str,
+        rel_path: &str,
+        base_hash: Option<String>,
+        new_hash: Option<String>,
+        size: u64,
+        modified_time: u64,
+    ) -> Result<u64, SyncerError> {
+        let norm_rel = normalize_rel_path(rel_path).map_err(SyncerError::ValidationError)?;
+        let payload_ref = new_hash.clone();
         let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
         let op_id = format!(
             "{}-{seq}",
@@ -735,28 +991,100 @@ impl ClientSession {
         }
     }
 
-    /// Uploads a content-addressed blob to the server using the active bearer session token.
-    pub async fn upload_blob(&self, hash: &str, bytes: &[u8]) -> Result<(), SyncerError> {
-        let token = self
-            .inner
+    /// Returns the active bearer session token.
+    async fn session_token(&self) -> Result<String, SyncerError> {
+        self.inner
             .session_token
             .read()
             .await
             .clone()
-            .ok_or_else(|| SyncerError::Communication("Missing session token".into()))?;
-        self.inner.blob.put(hash, &token, bytes).await
+            .ok_or_else(|| SyncerError::Communication("Missing session token".into()))
+    }
+
+    /// Uploads a content-addressed blob from a seekable reader using resumable chunks.
+    async fn upload_blob_chunks<R: Read + Seek + Send + 'static>(
+        &self,
+        hash: &str,
+        manifest: ChunkManifest,
+        reader: R,
+    ) -> Result<(), SyncerError> {
+        let token = self.session_token().await?;
+        self.inner
+            .blob
+            .upload_chunks(hash, &manifest, reader, &token)
+            .await
+    }
+
+    /// Uploads a content-addressed blob from bytes using resumable fixed-size chunks.
+    pub async fn upload_blob(&self, hash: &str, bytes: &[u8]) -> Result<(), SyncerError> {
+        if bytes.len() > MAX_BLOB_SIZE {
+            return Err(SyncerError::ValidationError(
+                "Blob exceeds maximum size".into(),
+            ));
+        }
+        let (actual, chunk_hashes, size) =
+            hash_reader_chunks(&mut std::io::Cursor::new(bytes), bytes.len() as u64)?;
+        if actual != hash {
+            return Err(SyncerError::HashError(format!(
+                "Blob hash mismatch: expected {hash}, got {actual}"
+            )));
+        }
+        self.upload_blob_chunks(
+            hash,
+            ChunkManifest {
+                size,
+                chunk_size: BLOB_CHUNK_SIZE,
+                chunk_hashes,
+            },
+            std::io::Cursor::new(bytes.to_vec()),
+        )
+        .await
+    }
+
+    /// Uploads a content-addressed blob from a file on disk using bounded streaming chunks.
+    pub async fn upload_blob_from_path(&self, hash: &str, path: &Path) -> Result<(), SyncerError> {
+        let (actual, chunk_hashes, size) = hash_file_chunks(path)?;
+        if actual != hash {
+            return Err(SyncerError::HashError(format!(
+                "Blob hash mismatch: expected {hash}, got {actual}"
+            )));
+        }
+        let file = File::open(path)?;
+        self.upload_blob_chunks(
+            hash,
+            ChunkManifest {
+                size,
+                chunk_size: BLOB_CHUNK_SIZE,
+                chunk_hashes,
+            },
+            file,
+        )
+        .await
     }
 
     /// Downloads and SHA-256-verifies a content-addressed blob using the active bearer session token.
     pub async fn download_blob(&self, hash: &str) -> Result<Vec<u8>, SyncerError> {
-        let token = self
-            .inner
-            .session_token
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| SyncerError::Communication("Missing session token".into()))?;
+        let token = self.session_token().await?;
         self.inner.blob.get(hash, &token).await
+    }
+
+    /// Streams a content-addressed blob into `dest` with bounded memory and verifies
+    /// the whole-file SHA-256 before returning the byte count.
+    pub async fn download_blob_to_path(&self, hash: &str, dest: &Path) -> Result<u64, SyncerError> {
+        let token = self.session_token().await?;
+        let mut file = tokio::fs::File::create(dest).await?;
+        let (size, actual) = self
+            .inner
+            .blob
+            .get_to_writer(hash, &token, &mut file)
+            .await?;
+        if actual != hash {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(SyncerError::HashError(format!(
+                "Downloaded blob {hash} failed integrity check (got {actual})"
+            )));
+        }
+        Ok(size)
     }
 
     /// Saves or updates a local `FolderID -> local_root_path` mapping in memory and on disk.
@@ -988,6 +1316,36 @@ impl SessionInner {
         }
     }
 
+    /// Streams a remote blob into a unique local staging file, verifying the whole-file SHA-256.
+    async fn stage_remote_blob(
+        &self,
+        local_root: &Path,
+        hash: &str,
+        token: &str,
+    ) -> Result<PathBuf, SyncerError> {
+        let tmp_dir = local_root.join(crate::sync::STATE_DIR_NAME).join("tmp");
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = tmp_dir.join(format!("blob-{}-{seq}.download", std::process::id()));
+        let result = async {
+            let mut file = tokio::fs::File::create(&path).await?;
+            let (_, actual) = self.blob.get_to_writer(hash, token, &mut file).await?;
+            file.flush().await?;
+            if actual != hash {
+                return Err(SyncerError::HashError(format!(
+                    "Downloaded blob {hash} failed integrity check (got {actual})"
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e);
+        }
+        Ok(path)
+    }
+
     /// Downloads a remote mutation's blob (if any), applies it safely with echo suppression, and sends `PeerAck`.
     async fn apply_and_ack(&self, envelope: MutationEnvelope) {
         let Some(folder) = self
@@ -1001,12 +1359,13 @@ impl SessionInner {
             return;
         }
 
-        let payload_bytes = if let Some(ref hash) = envelope.payload_ref {
+        let root = PathBuf::from(&folder.local_root_path);
+        let staged = if let Some(ref hash) = envelope.payload_ref {
             let Some(token) = self.session_token.read().await.clone() else {
                 return;
             };
-            match self.blob.get(hash, &token).await {
-                Ok(bytes) => Some(bytes),
+            match self.stage_remote_blob(&root, hash, &token).await {
+                Ok(path) => Some(path),
                 Err(e) => {
                     eprintln!("Failed to download blob {hash}: {e}");
                     return;
@@ -1016,20 +1375,23 @@ impl SessionInner {
             None
         };
 
-        let root = PathBuf::from(&folder.local_root_path);
         let strategy = folder.conflict_strategy.clone();
         let echo = self.echo.clone();
         let env_clone = envelope.clone();
+        let staged_for_apply = staged.clone();
         let res = tokio::task::spawn_blocking(move || {
-            apply_mutation(
+            apply_mutation_from_file(
                 &root,
                 &env_clone,
-                payload_bytes.as_deref(),
+                staged_for_apply.as_deref(),
                 &strategy,
                 &echo,
             )
         })
         .await;
+        if let Some(ref staged) = staged {
+            let _ = tokio::fs::remove_file(staged).await;
+        }
 
         if let Ok(Ok(outcome)) = res {
             use crate::sync::apply::ApplyOutcome;
@@ -1093,9 +1455,11 @@ impl SessionInner {
             return;
         };
 
+        let root = PathBuf::from(&folder.local_root_path);
+
         // Pull missing remote files
         for entry in plan.pull_list {
-            let Ok(bytes) = self.blob.get(&entry.sha256, &token).await else {
+            let Ok(staged) = self.stage_remote_blob(&root, &entry.sha256, &token).await else {
                 continue;
             };
             let env = MutationEnvelope {
@@ -1110,18 +1474,29 @@ impl SessionInner {
                 modified_time: entry.modified_time,
                 payload_ref: Some(entry.sha256),
             };
-            let root = PathBuf::from(&folder.local_root_path);
+            let apply_root = root.clone();
             let strategy = folder.conflict_strategy.clone();
             let echo = self.echo.clone();
+            let staged_for_apply = staged.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                apply_mutation(&root, &env, Some(&bytes), &strategy, &echo)
+                apply_mutation_from_file(
+                    &apply_root,
+                    &env,
+                    Some(&staged_for_apply),
+                    &strategy,
+                    &echo,
+                )
             })
             .await;
+            let _ = tokio::fs::remove_file(&staged).await;
         }
 
         // Resolve conflicts via configured strategy
         for conflict in plan.conflicts {
-            let Ok(bytes) = self.blob.get(&conflict.remote.sha256, &token).await else {
+            let Ok(staged) = self
+                .stage_remote_blob(&root, &conflict.remote.sha256, &token)
+                .await
+            else {
                 continue;
             };
             let env = MutationEnvelope {
@@ -1136,31 +1511,51 @@ impl SessionInner {
                 modified_time: conflict.remote.modified_time,
                 payload_ref: Some(conflict.remote.sha256),
             };
-            let root = PathBuf::from(&folder.local_root_path);
+            let apply_root = root.clone();
             let strategy = folder.conflict_strategy.clone();
             let echo = self.echo.clone();
+            let staged_for_apply = staged.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                apply_mutation(&root, &env, Some(&bytes), &strategy, &echo)
+                apply_mutation_from_file(
+                    &apply_root,
+                    &env,
+                    Some(&staged_for_apply),
+                    &strategy,
+                    &echo,
+                )
             })
             .await;
+            let _ = tokio::fs::remove_file(&staged).await;
         }
 
-        // Push local-only files
+        // Push local-only files using bounded chunked uploads
         for rel_path in plan.push_list {
-            let abs = PathBuf::from(&folder.local_root_path).join(&rel_path);
-            let Ok(bytes) = fs::read(&abs) else {
-                continue;
-            };
-            let hash = sha256_bytes(&bytes);
-            if self.blob.put(&hash, &token, &bytes).await.is_err() {
-                continue;
-            }
-            let modified_time = fs::metadata(&abs)
+            let abs = root.join(&rel_path);
+            let Some(modified_time) = fs::metadata(&abs)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
-                .unwrap_or(0);
+            else {
+                continue;
+            };
+            let Ok((hash, chunk_hashes, size)) = hash_file_chunks(&abs) else {
+                continue;
+            };
+            let manifest = ChunkManifest {
+                size,
+                chunk_size: BLOB_CHUNK_SIZE,
+                chunk_hashes,
+            };
+            let Ok(file) = File::open(&abs) else { continue };
+            if self
+                .blob
+                .upload_chunks(&hash, &manifest, file, &token)
+                .await
+                .is_err()
+            {
+                continue;
+            }
             let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
             let _ = self
                 .out_tx
@@ -1173,7 +1568,7 @@ impl SessionInner {
                         base_hash: None,
                         new_hash: Some(hash.clone()),
                         rev: 0,
-                        size: bytes.len() as u64,
+                        size,
                         modified_time,
                         payload_ref: Some(hash),
                     },
@@ -1339,93 +1734,219 @@ fn persist_local_folders(
     Ok(())
 }
 
-/// Sends `PUT /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS).
-async fn blob_put_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+/// Sends one bearer-authenticated HTTP/1.1 request over a TCP or TLS stream.
+async fn send_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     authority: &str,
-    hash: &str,
     bearer_token: &str,
-    payload: &[u8],
-) -> Result<(), SyncerError> {
-    let header = format!(
-        "PUT /blobs/{hash} HTTP/1.1\r\n\
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+) -> Result<HttpResponseHead, SyncerError> {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\n\
          Host: {authority}\r\n\
          Authorization: Bearer {bearer_token}\r\n\
-         Content-Type: application/octet-stream\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        payload.len()
+         Connection: close\r\n"
     );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
-    let (status, _) = parse_http_response(&resp)?;
-    if status == 200 || status == 201 {
-        Ok(())
-    } else {
-        Err(SyncerError::Communication(format!(
-            "Blob upload {hash} failed with HTTP {status}"
-        )))
+    for (name, value) in extra_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
+    if let Some(payload) = body {
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    if let Some(payload) = body {
+        stream.write_all(payload).await?;
+    }
+    stream.flush().await?;
+    read_http_head(stream).await
 }
 
-/// Sends `GET /blobs/{hash}` with bearer authentication over any async byte stream (TCP or TLS)
-/// and verifies the returned bytes match the requested SHA-256 digest.
-async fn blob_get_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+/// Reads HTTP/1.1 response headers byte-by-byte so no body bytes are over-consumed.
+async fn read_http_head<S: AsyncRead + Unpin>(
     stream: &mut S,
-    authority: &str,
-    hash: &str,
-    bearer_token: &str,
-) -> Result<Vec<u8>, SyncerError> {
-    let req = format!(
-        "GET /blobs/{hash} HTTP/1.1\r\n\
-         Host: {authority}\r\n\
-         Authorization: Bearer {bearer_token}\r\n\
-         Connection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
-    let (status, body) = parse_http_response(&resp)?;
-    if status == 200 {
-        let actual = sha256_bytes(body);
-        if actual != hash {
-            return Err(SyncerError::HashError(format!(
-                "Downloaded blob {hash} failed integrity check (got {actual})"
-            )));
+) -> Result<HttpResponseHead, SyncerError> {
+    let mut head = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).await.map_err(|e| {
+            SyncerError::Communication(format!("Failed to read HTTP response head: {e}"))
+        })?;
+        head.push(byte[0]);
+        if head.len() > 16 * 1024 {
+            return Err(SyncerError::Communication(
+                "HTTP response headers too large".into(),
+            ));
         }
-        Ok(body.to_vec())
-    } else {
-        Err(SyncerError::Communication(format!(
-            "Blob download {hash} failed with HTTP {status}"
-        )))
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
     }
-}
-
-/// Parses the HTTP status code and body slice from a raw HTTP/1.1 response buffer.
-fn parse_http_response(raw: &[u8]) -> Result<(u16, &[u8]), SyncerError> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| SyncerError::Communication("Malformed HTTP response".into()))?;
-    let header_bytes = &raw[..sep];
-    let body = &raw[sep + 4..];
-    let status_line = std::str::from_utf8(header_bytes)
-        .map_err(|_| SyncerError::Communication("Non-UTF8 HTTP headers".into()))?
-        .lines()
-        .next()
-        .unwrap_or("");
-    let code = status_line
+    let text = std::str::from_utf8(&head)
+        .map_err(|_| SyncerError::Communication("Non-UTF8 HTTP headers".into()))?;
+    let status_line = text.lines().next().unwrap_or("");
+    let status = status_line
         .split_whitespace()
         .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
+        .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| {
             SyncerError::Communication(format!("Invalid HTTP status line: '{status_line}'"))
         })?;
-    Ok((code, body))
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in text.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    Ok(HttpResponseHead {
+        status,
+        content_length,
+        chunked,
+    })
+}
+
+/// Verifies the HTTP status code of a response before consuming its body.
+fn ensure_status(head: &HttpResponseHead, allowed: &[u16], what: &str) -> Result<(), SyncerError> {
+    if allowed.contains(&head.status) {
+        Ok(())
+    } else {
+        Err(SyncerError::Communication(format!(
+            "{what} failed with HTTP {}",
+            head.status
+        )))
+    }
+}
+
+/// Streams the HTTP/1.1 body in bounded 64 KiB reads (Content-Length or chunked encoding),
+/// writing to `writer`, optionally updating `hasher`, and enforcing `MAX_BLOB_SIZE`.
+async fn stream_http_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &HttpResponseHead,
+    writer: &mut W,
+    mut hasher: Option<&mut sha2::Sha256>,
+) -> Result<u64, SyncerError> {
+    // Heap-allocated so deeply nested async futures keep small stack frames.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    if head.chunked && head.content_length.is_none() {
+        loop {
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).await?;
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    line.push(byte[0]);
+                }
+                if line.len() > 64 {
+                    return Err(SyncerError::Communication("Invalid HTTP chunk size".into()));
+                }
+            }
+            let size_text = std::str::from_utf8(&line)
+                .map_err(|_| SyncerError::Communication("Invalid HTTP chunk size".into()))?;
+            let chunk_len = usize::from_str_radix(size_text.trim(), 16).map_err(|_| {
+                SyncerError::Communication(format!("Invalid HTTP chunk size: '{size_text}'"))
+            })?;
+            if chunk_len == 0 {
+                // Consume optional trailing headers ended by an empty CRLF line.
+                loop {
+                    let mut trailer = Vec::new();
+                    loop {
+                        stream.read_exact(&mut byte).await?;
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        if byte[0] != b'\r' {
+                            trailer.push(byte[0]);
+                        }
+                        if trailer.len() > 16 * 1024 {
+                            return Err(SyncerError::Communication(
+                                "HTTP trailers too large".into(),
+                            ));
+                        }
+                    }
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            total = total.saturating_add(chunk_len as u64);
+            if total > MAX_BLOB_SIZE as u64 {
+                return Err(SyncerError::ValidationError(
+                    "Blob exceeds maximum size".into(),
+                ));
+            }
+            let mut remaining = chunk_len;
+            while remaining > 0 {
+                let want = remaining.min(buf.len()) as usize;
+                let n = stream.read(&mut buf[..want]).await?;
+                if n == 0 {
+                    return Err(SyncerError::Communication("Truncated HTTP chunk".into()));
+                }
+                if let Some(h) = hasher.as_deref_mut() {
+                    h.update(&buf[..n]);
+                }
+                writer.write_all(&buf[..n]).await?;
+                remaining -= n;
+            }
+            let mut crlf = [0u8; 2];
+            stream.read_exact(&mut crlf).await?;
+            if crlf != *b"\r\n" {
+                return Err(SyncerError::Communication(
+                    "Malformed HTTP chunk terminator".into(),
+                ));
+            }
+        }
+    } else {
+        let limit = head.content_length.unwrap_or(MAX_BLOB_SIZE as u64);
+        if limit > MAX_BLOB_SIZE as u64 {
+            return Err(SyncerError::ValidationError(
+                "Blob exceeds maximum size".into(),
+            ));
+        }
+        let mut remaining = limit;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = stream.read(&mut buf[..want]).await?;
+            if n == 0 {
+                return Err(SyncerError::Communication(
+                    "Truncated HTTP response body".into(),
+                ));
+            }
+            if let Some(h) = hasher.as_deref_mut() {
+                h.update(&buf[..n]);
+            }
+            writer.write_all(&buf[..n]).await?;
+            total += n as u64;
+            remaining -= n as u64;
+        }
+    }
+    Ok(total)
+}
+
+/// Collects a small JSON response body (e.g. chunk status/manifest).
+async fn read_json_body<S: AsyncRead + Unpin, T: DeserializeOwned>(
+    stream: &mut S,
+    head: &HttpResponseHead,
+) -> Result<T, SyncerError> {
+    let mut body = Vec::new();
+    stream_http_body(stream, head, &mut body, None).await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| SyncerError::Communication(format!("Invalid JSON response: {e}")))
 }
 
 /// Returns the current Unix timestamp in seconds.

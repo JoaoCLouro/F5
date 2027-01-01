@@ -11,7 +11,8 @@ use crate::protocol::wire::{MutationEnvelope, normalize_rel_path};
 use crate::sync::STATE_DIR_NAME;
 use crate::sync::hash::{sha256_bytes, sha256_file};
 use dashmap::DashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -108,6 +109,38 @@ pub enum ApplyOutcome {
     ConflictPreserved { sibling_path: PathBuf },
 }
 
+/// Source of verified content for a remote mutation write: an in-memory slice or a
+/// staged file on disk. Using a file keeps large chunked downloads out of RAM.
+enum PayloadSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+impl PayloadSource<'_> {
+    fn hash(&self) -> Result<String, SyncerError> {
+        match self {
+            PayloadSource::Bytes(bytes) => Ok(sha256_bytes(bytes)),
+            PayloadSource::File(path) => sha256_file(path),
+        }
+    }
+
+    fn stage_into(&self, stage_path: &Path) -> Result<(), SyncerError> {
+        match self {
+            PayloadSource::Bytes(bytes) => fs::write(stage_path, bytes)?,
+            PayloadSource::File(path) => {
+                let src = File::open(path)?;
+                let mut dst = File::create(stage_path)?;
+                std::io::copy(
+                    &mut BufReader::with_capacity(64 * 1024, src),
+                    &mut BufWriter::with_capacity(64 * 1024, &mut dst),
+                )?;
+                dst.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Applies a preconditioned `MutationEnvelope` safely using atomic stage-and-rename
 /// and registers the resulting hash in `echo` to suppress watcher loops.
 ///
@@ -117,6 +150,40 @@ pub fn apply_mutation(
     local_root: &Path,
     envelope: &MutationEnvelope,
     payload_bytes: Option<&[u8]>,
+    strategy: &ConflictStrategy,
+    echo: &EchoSuppressor,
+) -> Result<ApplyOutcome, SyncerError> {
+    apply_mutation_inner(
+        local_root,
+        envelope,
+        payload_bytes.map(PayloadSource::Bytes),
+        strategy,
+        echo,
+    )
+}
+
+/// File-backed variant of [`apply_mutation`] for large chunked downloads.
+/// `payload_path` must point to a staged file whose SHA-256 matches `envelope.new_hash`.
+pub fn apply_mutation_from_file(
+    local_root: &Path,
+    envelope: &MutationEnvelope,
+    payload_path: Option<&Path>,
+    strategy: &ConflictStrategy,
+    echo: &EchoSuppressor,
+) -> Result<ApplyOutcome, SyncerError> {
+    apply_mutation_inner(
+        local_root,
+        envelope,
+        payload_path.map(PayloadSource::File),
+        strategy,
+        echo,
+    )
+}
+
+fn apply_mutation_inner(
+    local_root: &Path,
+    envelope: &MutationEnvelope,
+    payload: Option<PayloadSource<'_>>,
     strategy: &ConflictStrategy,
     echo: &EchoSuppressor,
 ) -> Result<ApplyOutcome, SyncerError> {
@@ -139,7 +206,7 @@ pub fn apply_mutation(
     if current_hash == envelope.base_hash {
         return match envelope.new_hash.as_deref() {
             Some(expected_hash) => {
-                let bytes = payload_bytes.ok_or_else(|| {
+                let payload = payload.ok_or_else(|| {
                     SyncerError::ValidationError(format!(
                         "Missing payload bytes for mutation {rel_path}"
                     ))
@@ -149,7 +216,7 @@ pub fn apply_mutation(
                     &envelope.folder_id,
                     &rel_path,
                     &target,
-                    bytes,
+                    payload,
                     expected_hash,
                     echo,
                 )?;
@@ -172,24 +239,12 @@ pub fn apply_mutation(
 
     match strategy {
         ConflictStrategy::DestWins => Ok(ApplyOutcome::ConflictKeptLocal),
-        ConflictStrategy::SourceWins => apply_conflict_remote(
-            local_root,
-            envelope,
-            &rel_path,
-            &target,
-            payload_bytes,
-            echo,
-        ),
+        ConflictStrategy::SourceWins => {
+            apply_conflict_remote(local_root, envelope, &rel_path, &target, payload, echo)
+        }
         ConflictStrategy::NewerWins => {
             if envelope.modified_time >= local_mtime {
-                apply_conflict_remote(
-                    local_root,
-                    envelope,
-                    &rel_path,
-                    &target,
-                    payload_bytes,
-                    echo,
-                )
+                apply_conflict_remote(local_root, envelope, &rel_path, &target, payload, echo)
             } else {
                 Ok(ApplyOutcome::ConflictKeptLocal)
             }
@@ -202,7 +257,7 @@ pub fn apply_mutation(
             );
             let sibling_abs = local_root.join(&sibling_name);
             if let Some(expected_hash) = envelope.new_hash.as_deref() {
-                let bytes = payload_bytes.ok_or_else(|| {
+                let payload = payload.ok_or_else(|| {
                     SyncerError::ValidationError(format!(
                         "Missing payload bytes for conflict sibling {sibling_name}"
                     ))
@@ -212,7 +267,7 @@ pub fn apply_mutation(
                     &envelope.folder_id,
                     &sibling_name,
                     &sibling_abs,
-                    bytes,
+                    payload,
                     expected_hash,
                     echo,
                 )?;
@@ -234,12 +289,12 @@ fn apply_conflict_remote(
     envelope: &MutationEnvelope,
     rel_path: &str,
     target: &Path,
-    payload_bytes: Option<&[u8]>,
+    payload: Option<PayloadSource<'_>>,
     echo: &EchoSuppressor,
 ) -> Result<ApplyOutcome, SyncerError> {
     match envelope.new_hash.as_deref() {
         Some(expected_hash) => {
-            let bytes = payload_bytes.ok_or_else(|| {
+            let payload = payload.ok_or_else(|| {
                 SyncerError::ValidationError(format!(
                     "Missing payload bytes for conflict overwrite {rel_path}"
                 ))
@@ -249,7 +304,7 @@ fn apply_conflict_remote(
                 &envelope.folder_id,
                 rel_path,
                 target,
-                bytes,
+                payload,
                 expected_hash,
                 echo,
             )?;
@@ -262,17 +317,18 @@ fn apply_conflict_remote(
     }
 }
 
-/// Writes bytes to a temp file, verifies SHA-256, records echo suppression, and atomically renames into place.
+/// Stages content into a temp file, verifies its SHA-256, records echo suppression,
+/// and atomically renames into place.
 fn atomic_stage_and_rename(
     local_root: &Path,
     folder_id: &str,
     rel_path: &str,
     target: &Path,
-    bytes: &[u8],
+    payload: PayloadSource<'_>,
     expected_hash: &str,
     echo: &EchoSuppressor,
 ) -> Result<(), SyncerError> {
-    let actual_hash = sha256_bytes(bytes);
+    let actual_hash = payload.hash()?;
     if actual_hash != expected_hash {
         return Err(SyncerError::HashError(format!(
             "Integrity check failed for {rel_path}: expected {expected_hash}, got {actual_hash}"
@@ -284,21 +340,26 @@ fn atomic_stage_and_rename(
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_path = tmp_dir.join(format!("{}-{seq}.part", std::process::id()));
 
-    fs::write(&stage_path, bytes)?;
-
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Register suppression BEFORE rename so the watcher sees the entry immediately.
-    echo.record(folder_id, rel_path, Some(expected_hash.to_string()));
-
-    if let Err(e) = fs::rename(&stage_path, target) {
+    let staged = (|| -> Result<(), SyncerError> {
+        payload.stage_into(&stage_path)?;
+        let staged_hash = sha256_file(&stage_path)?;
+        if staged_hash != expected_hash {
+            return Err(SyncerError::HashError(format!(
+                "Staged integrity check failed for {rel_path}: expected {expected_hash}, got {staged_hash}"
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Register suppression BEFORE rename so the watcher sees the entry immediately.
+        echo.record(folder_id, rel_path, Some(expected_hash.to_string()));
+        fs::rename(&stage_path, target)?;
+        Ok(())
+    })();
+    if staged.is_err() {
         let _ = fs::remove_file(&stage_path);
-        return Err(SyncerError::Io(e));
     }
-
-    Ok(())
+    staged
 }
 
 /// Records a deletion in the echo suppressor and removes the target file if it exists.
@@ -433,6 +494,29 @@ mod tests {
             }
             other => panic!("expected ConflictPreserved, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_backed_apply_uses_bounded_streaming_and_preserves_hash_check() {
+        let dir = tempdir().unwrap();
+        let echo = EchoSuppressor::new();
+        let staged = dir.path().join("staged.bin");
+        let content = vec![0x5Au8; 2 * 1024 * 1024 + 77];
+        fs::write(&staged, &content).unwrap();
+        let hash = sha256_bytes(&content);
+        let env = make_env("big/blob.bin", None, Some(hash.clone()), 100);
+
+        let outcome = apply_mutation_from_file(
+            dir.path(),
+            &env,
+            Some(&staged),
+            &ConflictStrategy::NewerWins,
+            &echo,
+        )
+        .unwrap();
+        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert_eq!(fs::read(dir.path().join("big/blob.bin")).unwrap(), content);
+        assert!(echo.check_and_consume("folder-1", "big/blob.bin", Some(&hash)));
     }
 
     #[test]

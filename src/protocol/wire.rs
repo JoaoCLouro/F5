@@ -20,6 +20,12 @@ pub const MAX_WIRE_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// Maximum allowed blob upload size (64 MiB).
 pub const MAX_BLOB_SIZE: usize = 64 * 1024 * 1024;
 
+/// Fixed size of every non-final chunk in a chunked blob transfer (1 MiB).
+pub const BLOB_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Maximum number of chunks for a maximum-size blob.
+pub const MAX_BLOB_CHUNKS: usize = MAX_BLOB_SIZE.div_ceil(BLOB_CHUNK_SIZE);
+
 /// Default bounded per-folder operation log capacity on the relay server.
 pub const DEFAULT_OP_LOG_CAPACITY: usize = 1000;
 
@@ -257,6 +263,40 @@ pub enum ProtocolErrorCode {
     BlobMissing,
     BadRequest,
     Internal,
+}
+
+/// Describes the fixed-size chunk decomposition of a content-addressed whole-file blob.
+///
+/// `chunk_hashes[i]` is the domain-separated SHA-256 of chunk `i` (see `sync::hash::chunk_hash`),
+/// while the blob's identity remains the SHA-256 of the concatenated chunk bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkManifest {
+    pub size: u64,
+    pub chunk_size: usize,
+    pub chunk_hashes: Vec<String>,
+}
+
+impl ChunkManifest {
+    /// Returns the exact length of chunk `index`, or `None` if out of range.
+    pub fn expected_chunk_len(&self, index: usize) -> Option<usize> {
+        if index >= self.chunk_hashes.len() {
+            return None;
+        }
+        let start = (index as u64).saturating_mul(self.chunk_size as u64);
+        if start >= self.size {
+            return Some(0);
+        }
+        let remaining = self.size - start;
+        Some(remaining.min(self.chunk_size as u64) as usize)
+    }
+}
+
+/// Status of a resumable chunked blob upload returned by `GET /blobs/{hash}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkUploadStatus {
+    pub complete: bool,
+    pub manifest: Option<ChunkManifest>,
+    pub received: Vec<usize>,
 }
 
 /// Local folder binding configuration stored strictly on the client.

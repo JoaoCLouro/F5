@@ -5,7 +5,7 @@ use crate::protocol::encode_rkyv;
 use crate::protocol::sync::FileMetaData;
 use crate::protocol::wire::{LocalFolderState, normalize_rel_path};
 use crate::sync::diff::build_file_delta;
-use crate::sync::hash::sha256_bytes;
+use crate::sync::hash::sha256_file;
 use crate::sync::should_ignore_path;
 use crate::sync::store::{
     commit_snapshot, get_or_open_db, load_historical_meta, remove_meta, save_raw_meta,
@@ -140,8 +140,8 @@ pub(crate) async fn process_paired_batch(
 
         let base_hash = prev_meta.as_ref().map(|m| m.hash.clone());
 
-        // Inspect file on disk (missing path represents deletion).
-        let (current_bytes, current_hash, size, modified_time) = if abs_path.exists() {
+        // Inspect file on disk (missing path represents deletion), hashing without buffering content.
+        let (current_hash, size, modified_time) = if abs_path.exists() {
             let fs_meta = std::fs::metadata(&abs_path).map_err(|e| {
                 SyncerError::Daemon(format!("Failed to stat {}: {e}", abs_path.display()))
             })?;
@@ -154,17 +154,14 @@ pub(crate) async fn process_paired_batch(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let bytes = std::fs::read(&abs_path).map_err(|e| {
-                SyncerError::Daemon(format!("Failed to read {}: {e}", abs_path.display()))
-            })?;
-            let hash = sha256_bytes(&bytes);
-            (Some(bytes), Some(hash), fs_meta.len(), modified_time)
+            let hash = sha256_file(&abs_path)?;
+            (Some(hash), fs_meta.len(), modified_time)
         } else {
             let deleted_at = std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            (None, None, 0, deleted_at)
+            (None, 0, deleted_at)
         };
 
         // 1. Echo suppression: drop events produced by our own remote applies.
@@ -184,16 +181,22 @@ pub(crate) async fn process_paired_batch(
             continue;
         }
 
-        // 3. Upload blob (if write) and wait for decoupled ServerAck.
-        session
-            .push_mutation(
-                &folder.folder_id,
-                &rel_str,
-                base_hash,
-                current_bytes.as_deref(),
-                modified_time,
-            )
-            .await?;
+        // 3. Upload chunks (if write) and wait for decoupled ServerAck.
+        if current_hash.is_some() {
+            session
+                .push_mutation_from_file(
+                    &folder.folder_id,
+                    &rel_str,
+                    base_hash,
+                    &abs_path,
+                    modified_time,
+                )
+                .await?;
+        } else {
+            session
+                .push_mutation(&folder.folder_id, &rel_str, base_hash, None, modified_time)
+                .await?;
+        }
 
         // 4. Commit-after-delivery: update sled ONLY after ServerAck succeeds.
         persist_paired_meta(db, &rel_str, current_hash.as_deref(), size, modified_time).await?;
@@ -267,6 +270,7 @@ mod tests {
     use crate::net::server::store::BrokerStore;
     use crate::protocol::sync::ConflictStrategy;
     use crate::protocol::wire::FolderAcl;
+    use crate::sync::hash::sha256_bytes;
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
     use tempfile::tempdir;
