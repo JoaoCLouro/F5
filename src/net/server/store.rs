@@ -1101,6 +1101,11 @@ impl BrokerStore {
         let manifest = self
             .chunk_manifest(hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
+        if index >= manifest.chunk_hashes.len() {
+            return Err(SyncerError::ValidationError(format!(
+                "Chunk index {index} out of range"
+            )));
+        }
         let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
             SyncerError::ValidationError(format!("Chunk index {index} out of range"))
         })?;
