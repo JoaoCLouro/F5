@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cleanly stops and removes the `f5` binary and systemd user service.
-# Keeps ~/.config/f5 (your Ed25519 key, certs, and config) unless --purge is passed.
+# Locks LUKS storage if mounted, and keeps ~/.config/f5 unless --purge is passed.
 
 set -euo pipefail
 
@@ -9,6 +9,8 @@ INSTALL_DIR="${F5_INSTALL_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${F5_CONFIG_DIR:-$HOME/.config/f5}"
 SERVICE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE_FILE="$SERVICE_DIR/f5.service"
+MOUNT="${F5_MOUNT:-/mnt/syncer-storage}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<EOF
@@ -50,7 +52,17 @@ if [[ -f "$SERVICE_FILE" ]]; then
     echo "Removed systemd service $SERVICE_FILE"
 fi
 
-# 2. Stop running daemon cleanly if binary is installed
+# 2. Lock LUKS storage cleanly before removing the binary (if mounted)
+if mountpoint -q "$MOUNT" 2>/dev/null; then
+    if [[ -x "$SCRIPT_DIR/f5-luks.sh" ]]; then
+        echo "Locking LUKS storage at $MOUNT..."
+        sudo F5_MOUNT="$MOUNT" F5_BIN="$INSTALL_DIR/f5" "$SCRIPT_DIR/f5-luks.sh" lock || true
+    else
+        echo "Warning: $MOUNT is still mounted. Lock it manually with cryptsetup." >&2
+    fi
+fi
+
+# 3. Stop running daemon cleanly if binary is installed
 if [[ -x "$INSTALL_DIR/f5" ]]; then
     "$INSTALL_DIR/f5" stop >/dev/null 2>&1 || true
     rm -f "$INSTALL_DIR/f5"
@@ -59,16 +71,17 @@ else
     echo "Binary $INSTALL_DIR/f5 not found (skipping)"
 fi
 
-# 3. Clean up runtime socket/lock if left behind
+# 4. Clean up runtime socket/lock if left behind
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/f5-$(id -u)}"
 rm -f "$RUNTIME_DIR/f5.sock" "$RUNTIME_DIR/f5.lock"
 
-# 4. Optionally purge config, keys, certs, and local folder mappings
+# 5. Optionally purge config, keys, certs, and local folder mappings
 if [[ "$PURGE" == true ]]; then
     if [[ -d "$CONFIG_DIR" ]]; then
         rm -rf "$CONFIG_DIR"
         echo "Removed config directory $CONFIG_DIR"
     fi
+    echo "Note: LUKS partitions are never wiped by uninstall.sh."
 else
     echo "Kept config directory $CONFIG_DIR (pass --purge to remove keys and configs)."
 fi
