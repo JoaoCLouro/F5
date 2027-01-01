@@ -12,7 +12,7 @@ use bytes::Bytes;
 use f5::{
     daemon,
     protocol::ipc::{ControlRequest, ControlResponse},
-    protocol::sync::{Action, Changes, NetInfo, RequestAction, User},
+    protocol::sync::{Action, RequestAction},
 };
 use futures::{SinkExt, StreamExt};
 use local_ip_address::local_ip;
