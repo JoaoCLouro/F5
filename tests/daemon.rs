@@ -582,8 +582,11 @@ fn free_local_addr() -> SocketAddr {
     loop {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // nextest runs each test in its own process, so give each PID its own block.
-        let port = 10_000 + ((std::process::id() * 32 + n) % 20_000) as u16;
-        if let Ok(listener) = std::net::TcpListener::bind((ip, port)) {
+        // Step by 2 because plaintext servers default their protocol listener to `port + 1`.
+        let port = 10_000 + ((std::process::id() * 64 + n * 2) % 20_000) as u16;
+        if let Ok(listener) = std::net::TcpListener::bind((ip, port))
+            && std::net::TcpListener::bind((ip, port.saturating_add(1))).is_ok()
+        {
             return listener.local_addr().unwrap();
         }
     }

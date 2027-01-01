@@ -1031,7 +1031,7 @@ impl BrokerStore {
         }
         let body = serde_json::to_vec(manifest)
             .map_err(|e| SyncerError::ValidationError(format!("Invalid manifest JSON: {e}")))?;
-        atomic_write(&path, &body)
+        atomic_write(&self.blob_dir, &path, &body)
     }
 
     /// Returns the chunk manifest for a pending or published blob, or `None` if unknown.
@@ -1101,11 +1101,6 @@ impl BrokerStore {
         let manifest = self
             .chunk_manifest(hash)?
             .ok_or_else(|| SyncerError::ValidationError("Missing chunk manifest".into()))?;
-        if index >= manifest.chunk_hashes.len() {
-            return Err(SyncerError::ValidationError(format!(
-                "Chunk index {index} out of range"
-            )));
-        }
         let expected_len = manifest.expected_chunk_len(index).ok_or_else(|| {
             SyncerError::ValidationError(format!("Chunk index {index} out of range"))
         })?;
@@ -1134,7 +1129,7 @@ impl BrokerStore {
                 _ => {}
             }
         }
-        atomic_write(&path, bytes)
+        atomic_write(&self.blob_dir, &path, bytes)
     }
 
     /// Reads and verifies a single chunk from a published or pending blob.
@@ -1312,9 +1307,10 @@ impl BrokerStore {
     }
 }
 
-/// Writes `bytes` to `path` via a same-directory temp file and atomic rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SyncerError> {
-    if path.is_absolute()
+/// Writes `bytes` to `path` (strictly confined inside `base_dir`) via a same-directory
+/// temp file and atomic rename.
+fn atomic_write(base_dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), SyncerError> {
+    if !path.starts_with(base_dir)
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))

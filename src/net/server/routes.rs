@@ -1,7 +1,7 @@
 use crate::error::SyncerError;
 use crate::net::server::ServerState;
 use crate::net::server::broker::handle_ws_connection;
-use crate::net::server::store::BrokerStore;
+use crate::net::server::store::{BrokerStore, is_valid_sha256_hex};
 use crate::protocol::wire::{ChunkManifest, ChunkUploadStatus};
 use axum::{
     Json, Router,
@@ -139,10 +139,6 @@ pub async fn get_chunk_manifest(
         .map_err(map_store_error)?
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(manifest))
-}
-
-fn is_valid_sha256_hex(hash: &str) -> bool {
-    hash.len() == 64 && hash.as_bytes().iter().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Uploads one verified chunk of a resumable blob upload.
