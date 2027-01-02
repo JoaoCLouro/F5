@@ -59,6 +59,27 @@ pub struct ServerConfig {
     pub tls_key_path: Option<PathBuf>,
 }
 
+/// Network pacing limits for the relay server. `0` means unlimited.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkConfig {
+    /// Global sustained upload cap (server -> remote peers), in KiB/s. `0` = unlimited.
+    #[serde(default)]
+    pub max_upload_kbps: u64,
+    /// Global sustained download cap (remote peers -> server), in KiB/s. `0` = unlimited.
+    #[serde(default)]
+    pub max_download_kbps: u64,
+    /// When `false` (default), loopback and private/LAN peers are exempt from throttling.
+    #[serde(default)]
+    pub throttle_lan: bool,
+}
+
+impl NetworkConfig {
+    /// Returns true when no throttling is configured.
+    pub fn is_unlimited(&self) -> bool {
+        self.max_upload_kbps == 0 && self.max_download_kbps == 0
+    }
+}
+
 /// Shared configuration loaded from a single TOML file (`config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TomlConfig {
@@ -76,6 +97,9 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub server: ServerConfig,
+
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
 
 pub type SharedConfig = TomlConfig;
@@ -92,6 +116,7 @@ impl Default for TomlConfig {
             ignore_patterns: Vec::new(),
             client: ClientConfig::default(),
             server: ServerConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -478,6 +503,35 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tempfile::tempdir;
+
+    #[test]
+    fn network_config_defaults_and_toml_roundtrip() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let cfg = load_toml_config(&missing).unwrap();
+        assert_eq!(cfg.network.max_upload_kbps, 0);
+        assert_eq!(cfg.network.max_download_kbps, 0);
+        assert!(!cfg.network.throttle_lan);
+        assert!(cfg.network.is_unlimited());
+
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"role = "server"
+
+[network]
+max_upload_kbps = 1024
+max_download_kbps = 2048
+throttle_lan = true
+"#,
+        )
+        .unwrap();
+        let cfg = load_toml_config(&path).unwrap();
+        assert_eq!(cfg.network.max_upload_kbps, 1024);
+        assert_eq!(cfg.network.max_download_kbps, 2048);
+        assert!(cfg.network.throttle_lan);
+        assert!(!cfg.network.is_unlimited());
+    }
 
     #[test]
     fn validate_port_handles_empty_zero_invalid_and_valid() {

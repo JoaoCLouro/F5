@@ -6,6 +6,7 @@ use crate::config::{
     NodeRole, load_local_config, load_toml_config, register_server_config, resolve_bind_ip,
     resolve_port,
 };
+use crate::net::rate_limit::RateLimiter;
 use crate::net::tls::{ensure_server_tls_files, load_tls_acceptor, serve_axum_tls};
 use crate::sync::STATE_DIR_NAME;
 use axum::extract::FromRef;
@@ -17,6 +18,12 @@ use tokio::net::TcpListener;
 #[derive(Clone)]
 pub struct ServerState {
     pub broker: Arc<BrokerStore>,
+    /// Global server->peer upload cap (applies to blob downloads / WS sends to remote peers).
+    pub upload_limiter: Option<Arc<RateLimiter>>,
+    /// Global peer->server download cap (applies to blob uploads / reads from remote peers).
+    pub download_limiter: Option<Arc<RateLimiter>>,
+    /// When false (default), loopback/private peers are exempt from throttling.
+    pub throttle_lan: bool,
 }
 
 impl Default for ServerState {
@@ -30,7 +37,12 @@ impl Default for ServerState {
             BrokerStore::open_temporary(tmp_blobs)
                 .expect("failed to initialize temporary broker store"),
         );
-        Self { broker }
+        Self {
+            broker,
+            upload_limiter: None,
+            download_limiter: None,
+            throttle_lan: false,
+        }
     }
 }
 
@@ -172,8 +184,28 @@ pub async fn build_server(
         Some(proto_listener)
     };
 
+    let upload_limiter = RateLimiter::from_kbps(shared_cfg.network.max_upload_kbps);
+    let download_limiter = RateLimiter::from_kbps(shared_cfg.network.max_download_kbps);
+    if let Some(l) = &upload_limiter {
+        eprintln!(
+            "Network upload cap enabled: {} KiB/s (burst ~{} KiB)",
+            shared_cfg.network.max_upload_kbps,
+            (l.burst_bytes() / 1024.0) as u64
+        );
+    }
+    if let Some(l) = &download_limiter {
+        eprintln!(
+            "Network download cap enabled: {} KiB/s (burst ~{} KiB)",
+            shared_cfg.network.max_download_kbps,
+            (l.burst_bytes() / 1024.0) as u64
+        );
+    }
+
     let state = ServerState {
         broker: Arc::clone(&broker_store),
+        upload_limiter: upload_limiter.clone(),
+        download_limiter: download_limiter.clone(),
+        throttle_lan: shared_cfg.network.throttle_lan,
     };
     let app = setup_routes_with_state(state);
 
@@ -189,7 +221,15 @@ pub async fn build_server(
         }
     };
 
-    let broker_task = proto_listener.map(|pl| tokio::spawn(broker::serve_broker(pl, broker_store)));
+    let broker_task = proto_listener.map(|pl| {
+        tokio::spawn(broker::serve_broker(
+            pl,
+            broker_store,
+            upload_limiter.clone(),
+            download_limiter.clone(),
+            shared_cfg.network.throttle_lan,
+        ))
+    });
 
     if let Some(tx) = ready {
         let _ = tx.send(Ok(()));
@@ -198,7 +238,8 @@ pub async fn build_server(
     match tls_acceptor {
         Some(acceptor) => serve_axum_tls(listener, app, acceptor).await,
         None => {
-            if let Err(e) = axum::serve(listener, app).await {
+            let make_svc = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            if let Err(e) = axum::serve(listener, make_svc).await {
                 eprintln!("Server error: {e}");
             }
         }

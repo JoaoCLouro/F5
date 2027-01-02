@@ -100,6 +100,12 @@ role = "server"
 port = 8080
 tls_cert_path = "$CONFIG_DIR/server.crt"
 tls_key_path = "$CONFIG_DIR/server.key"
+
+[network]
+max_upload_kbps = 0
+max_download_kbps = 0
+
+throttle_lan = false
 EOF
         else
             cat > "$CONFIG_PATH" <<EOF
