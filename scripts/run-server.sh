@@ -53,6 +53,12 @@ role = "server"
 port = ${SERVER_PORT:-8080}
 tls_cert_path = "$(dirname "$CONFIG_PATH")/server.crt"
 tls_key_path = "$(dirname "$CONFIG_PATH")/server.key"
+
+[network]
+max_upload_kbps = 0
+max_download_kbps = 0
+
+throttle_lan = false
 EOF
     echo "Created starter server config at $CONFIG_PATH"
 fi
