@@ -6,6 +6,7 @@
 //! serves op-log replay or manifest reconciliation on reconnect.
 
 use crate::config::identity::client_id_hex;
+use crate::net::rate_limit::{RateLimiter, should_throttle};
 use crate::net::server::store::{BrokerStore, now_secs};
 use crate::protocol::wire::{
     MAX_WIRE_FRAME_LEN, PROTOCOL_VERSION, PendingPairNotice, ProtocolErrorCode, WireFrame,
@@ -17,6 +18,7 @@ use bytes::Bytes;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -34,14 +36,22 @@ enum FrameConn {
 }
 
 /// Accepts outbound client TCP protocol streams and drives each connection's lifecycle.
-pub async fn serve_broker(listener: TcpListener, store: Arc<BrokerStore>) {
+pub async fn serve_broker(
+    listener: TcpListener,
+    store: Arc<BrokerStore>,
+    upload_limiter: Option<Arc<RateLimiter>>,
+    download_limiter: Option<Arc<RateLimiter>>,
+    throttle_lan: bool,
+) {
     loop {
         match listener.accept().await {
-            Ok((stream, _addr)) => {
+            Ok((stream, addr)) => {
                 let store = Arc::clone(&store);
+                let ul = select_limiter(upload_limiter.as_ref(), Some(addr.ip()), throttle_lan);
+                let dl = select_limiter(download_limiter.as_ref(), Some(addr.ip()), throttle_lan);
                 tokio::spawn(async move {
                     let conn = FrameConn::Tcp(Framed::new(stream, wire_codec()));
-                    if let Err(e) = handle_connection(conn, store).await {
+                    if let Err(e) = handle_connection(conn, store, ul, dl).await {
                         eprintln!("Protocol connection closed with error: {e}");
                     }
                 });
@@ -56,25 +66,84 @@ pub async fn serve_broker(listener: TcpListener, store: Arc<BrokerStore>) {
 
 /// Drives a single upgraded WebSocket (`wss://<server>/ws`) connection through the same
 /// handshake, pairing, relay, and catch-up logic as TCP broker connections.
-pub async fn handle_ws_connection(ws: WebSocket, store: Arc<BrokerStore>) {
-    if let Err(e) = handle_connection(FrameConn::Ws(ws), store).await {
+pub async fn handle_ws_connection(
+    ws: WebSocket,
+    store: Arc<BrokerStore>,
+    upload_limiter: Option<Arc<RateLimiter>>,
+    download_limiter: Option<Arc<RateLimiter>>,
+    peer_ip: Option<IpAddr>,
+    throttle_lan: bool,
+) {
+    let ul = select_limiter(upload_limiter.as_ref(), peer_ip, throttle_lan);
+    let dl = select_limiter(download_limiter.as_ref(), peer_ip, throttle_lan);
+    if let Err(e) = handle_connection(FrameConn::Ws(ws), store, ul, dl).await {
         eprintln!("WebSocket protocol connection closed with error: {e}");
     }
 }
 
+fn select_limiter(
+    limiter: Option<&Arc<RateLimiter>>,
+    peer_ip: Option<IpAddr>,
+    throttle_lan: bool,
+) -> Option<Arc<RateLimiter>> {
+    let limiter = limiter?.clone();
+    let Some(ip) = peer_ip else {
+        // Unknown peer (e.g. WS without connect info): apply cap to be safe.
+        return Some(limiter);
+    };
+    if should_throttle(ip, throttle_lan) {
+        Some(limiter)
+    } else {
+        None
+    }
+}
+
 /// Serializes and sends a single `WireFrame` over TCP or binary WebSocket framing.
-async fn send_frame(conn: &mut FrameConn, frame: &WireFrame) -> Result<(), String> {
+/// When a limiter is present, large payloads are paced in small sub-chunks to avoid bursts.
+async fn send_frame(
+    conn: &mut FrameConn,
+    frame: &WireFrame,
+    upload_limiter: Option<&Arc<RateLimiter>>,
+) -> Result<(), String> {
     let encoded = encode_wire_rkyv(frame)?;
     let bytes = Bytes::from(encoded);
     match conn {
-        FrameConn::Tcp(framed) => framed
-            .send(bytes)
-            .await
-            .map_err(|e| format!("Failed to send wire frame: {e}")),
-        FrameConn::Ws(ws) => ws
-            .send(WsMessage::Binary(bytes))
-            .await
-            .map_err(|e| format!("Failed to send WebSocket frame: {e}")),
+        FrameConn::Tcp(framed) => {
+            if let Some(lim) = upload_limiter {
+                // Pace accounting in small slices (smooths scheduler), then send one framed message.
+                // (Length-delimited codec requires one send per frame.)
+                let chunk_size =
+                    crate::net::rate_limit::pace_chunk_bytes(Some(lim.bytes_per_sec()));
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let end = (offset + chunk_size).min(bytes.len());
+                    lim.acquire(end - offset).await;
+                    offset = end;
+                }
+            }
+            framed
+                .send(bytes)
+                .await
+                .map_err(|e| format!("Failed to send wire frame: {e}"))
+        }
+        FrameConn::Ws(ws) => {
+            // WebSocket frames are message-oriented; pacing is applied by awaiting the limiter
+            // per logical frame (and by the blob/chunk transfer paths which dominate bytes).
+            if let Some(lim) = upload_limiter {
+                // Pace logically in slices so limiter accounting is smooth for large frames.
+                let chunk_size =
+                    crate::net::rate_limit::pace_chunk_bytes(Some(lim.bytes_per_sec()));
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let end = (offset + chunk_size).min(bytes.len());
+                    lim.acquire(end - offset).await;
+                    offset = end;
+                }
+            }
+            ws.send(WsMessage::Binary(bytes))
+                .await
+                .map_err(|e| format!("Failed to send WebSocket frame: {e}"))
+        }
     }
 }
 
@@ -108,11 +177,17 @@ async fn recv_frame(conn: &mut FrameConn) -> Result<Option<WireFrame>, String> {
 }
 
 /// Runs the full lifecycle for one client connection: handshake, registration, and bidirectional message loop.
-async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Result<(), String> {
+async fn handle_connection(
+    mut conn: FrameConn,
+    store: Arc<BrokerStore>,
+    upload_limiter: Option<Arc<RateLimiter>>,
+    download_limiter: Option<Arc<RateLimiter>>,
+) -> Result<(), String> {
+    let _ = &download_limiter; // reserved for read-side pacing; send path is upload-paced
     // 1. Mandatory Ed25519 challenge-response handshake before any control/sync frames.
     let node_id = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        perform_server_handshake(&mut conn, &store),
+        perform_server_handshake(&mut conn, &store, upload_limiter.as_ref()),
     )
     .await
     {
@@ -124,6 +199,7 @@ async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Resu
                     code,
                     message: msg.clone(),
                 },
+                upload_limiter.as_ref(),
             )
             .await;
             return Err(msg);
@@ -136,6 +212,7 @@ async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Resu
                     code: ProtocolErrorCode::InvalidHandshake,
                     message: msg.clone(),
                 },
+                upload_limiter.as_ref(),
             )
             .await;
             return Err(msg);
@@ -150,7 +227,7 @@ async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Resu
         tokio::select! {
             outbound = out_rx.recv() => match outbound {
                 Some(frame) => {
-                    if let Err(e) = send_frame(&mut conn, &frame).await {
+                    if let Err(e) = send_frame(&mut conn, &frame, upload_limiter.as_ref()).await {
                         break Err(e);
                     }
                 }
@@ -176,6 +253,7 @@ async fn handle_connection(mut conn: FrameConn, store: Arc<BrokerStore>) -> Resu
 async fn perform_server_handshake(
     framed: &mut FrameConn,
     store: &BrokerStore,
+    upload_limiter: Option<&Arc<RateLimiter>>,
 ) -> Result<String, (ProtocolErrorCode, String)> {
     let Some(hello) = recv_frame(framed)
         .await
@@ -234,6 +312,7 @@ async fn perform_server_handshake(
             nonce,
             server_timestamp,
         },
+        upload_limiter,
     )
     .await
     .map_err(|e| (ProtocolErrorCode::Internal, e))?;
@@ -282,6 +361,7 @@ async fn perform_server_handshake(
             expires_at,
             active_folders,
         },
+        upload_limiter,
     )
     .await
     .map_err(|e| (ProtocolErrorCode::Internal, e))?;

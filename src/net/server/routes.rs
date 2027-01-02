@@ -1,4 +1,5 @@
 use crate::error::SyncerError;
+use crate::net::rate_limit::{RateLimiter, pace_chunk_bytes, should_throttle};
 use crate::net::server::ServerState;
 use crate::net::server::broker::handle_ws_connection;
 use crate::net::server::store::{BrokerStore, is_valid_sha256_hex};
@@ -6,12 +7,17 @@ use crate::protocol::wire::{ChunkManifest, ChunkUploadStatus};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, Request, State, WebSocketUpgrade},
-    http::{HeaderMap, StatusCode, header},
+    extract::{
+        ConnectInfo, FromRequestParts, Path, Request, State, WebSocketUpgrade,
+        connect_info::MockConnectInfo,
+    },
+    http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use futures::StreamExt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
@@ -48,9 +54,22 @@ pub async fn root() -> &'static str {
 /// stream handled by the broker protocol (`wss://<server>/ws`).
 pub async fn ws_upgrade(
     ws: WebSocketUpgrade,
-    State(broker): State<Arc<BrokerStore>>,
+    State(state): State<ServerState>,
+    peer: PeerAddr,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, broker))
+    let peer_ip = peer.0;
+    let upload = peer_limiter(state.upload_limiter.clone(), peer, state.throttle_lan);
+    let download = peer_limiter(state.download_limiter, peer, state.throttle_lan);
+    ws.on_upgrade(move |socket| {
+        handle_ws_connection(
+            socket,
+            Arc::clone(&state.broker),
+            upload,
+            download,
+            peer_ip,
+            state.throttle_lan,
+        )
+    })
 }
 
 /// Extracts the token value from an `Authorization: Bearer <token>` header, if present.
@@ -86,34 +105,143 @@ fn map_store_error(err: SyncerError) -> StatusCode {
     }
 }
 
+/// Optional peer IP extractor (available on live HTTP/TLS/WS connections; absent in
+/// direct `oneshot` router tests).
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<axum::extract::Extension<MockConnectInfo<SocketAddr>>>()
+                    .map(|e| e.0.0.ip())
+            });
+        Ok(Self(ip))
+    }
+}
+
+/// Selects a shared limiter for a peer connection, exempting LAN/loopback by default.
+fn peer_limiter(
+    limiter: Option<Arc<RateLimiter>>,
+    peer: PeerAddr,
+    throttle_lan: bool,
+) -> Option<Arc<RateLimiter>> {
+    let limiter = limiter?;
+    match peer.0 {
+        Some(ip) if !should_throttle(ip, throttle_lan) => None,
+        // Unknown peer (e.g. direct router oneshot in tests): apply cap conservatively.
+        _ => Some(limiter),
+    }
+}
+
+/// Paces a byte stream through an optional limiter in small sub-chunks so a single
+/// large file read never produces one abrupt socket burst.
+fn paced_body<S>(
+    stream: S,
+    limiter: Option<Arc<RateLimiter>>,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin + 'static,
+{
+    futures::stream::unfold(
+        (stream, limiter, Bytes::new(), 0usize),
+        |(mut stream, limiter, mut pending, mut off)| async move {
+            loop {
+                if off < pending.len() {
+                    let pace = pace_chunk_bytes(limiter.as_ref().map(|l| l.bytes_per_sec()));
+                    let end = (off + pace).min(pending.len());
+                    let slice = pending.slice(off..end);
+                    if let Some(lim) = &limiter {
+                        lim.acquire(slice.len()).await;
+                    }
+                    let next_off = end;
+                    let next_pending = if next_off >= pending.len() {
+                        Bytes::new()
+                    } else {
+                        pending
+                    };
+                    let off = if next_pending.is_empty() { 0 } else { next_off };
+                    return Some((Ok(slice), (stream, limiter, next_pending, off)));
+                }
+                match stream.next().await {
+                    Some(Ok(bytes)) => {
+                        if limiter.is_none() {
+                            return Some((Ok(bytes), (stream, limiter, pending, off)));
+                        }
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        // Buffer this read and yield it in paced sub-chunks on subsequent polls.
+                        pending = bytes;
+                        off = 0;
+                        continue;
+                    }
+                    Some(Err(e)) => return Some((Err(e), (stream, limiter, pending, off))),
+                    None => return None,
+                }
+            }
+        },
+    )
+}
+
+/// Paces a bounded `Bytes` buffer through an optional peer download limiter.
+async fn pace_received(body: &Bytes, limiter: Option<Arc<RateLimiter>>) {
+    let Some(lim) = limiter else { return };
+    let pace = pace_chunk_bytes(Some(lim.bytes_per_sec()));
+    let mut off = 0usize;
+    while off < body.len() {
+        let end = (off + pace).min(body.len());
+        lim.acquire(end - off).await;
+        off = end;
+    }
+}
+
 /// Whole-blob upload kept for small/legacy clients; large blobs use the chunk endpoints.
 pub async fn upload_blob(
-    State(broker): State<Arc<BrokerStore>>,
+    State(state): State<ServerState>,
     Path(hash): Path<String>,
+    peer: PeerAddr,
     body: Bytes,
 ) -> StatusCode {
-    match broker.store_blob(&hash, &body) {
+    let limiter = peer_limiter(state.download_limiter, peer, state.throttle_lan);
+    pace_received(&body, limiter).await;
+    match state.broker.store_blob(&hash, &body) {
         Ok(()) => StatusCode::CREATED,
         Err(e) => map_store_error(e),
     }
 }
 
 /// Streams a published blob from disk with bounded memory and an explicit `Content-Length`.
+/// When a server upload limiter is configured, bytes are paced in small sub-chunks.
 pub async fn download_blob(
-    State(broker): State<Arc<BrokerStore>>,
+    State(state): State<ServerState>,
     Path(hash): Path<String>,
+    peer: PeerAddr,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let Some((path, len)) = broker.blob_path(&hash).map_err(map_store_error)? else {
+    let Some((path, len)) = state.broker.blob_path(&hash).map_err(map_store_error)? else {
         return Err(StatusCode::NOT_FOUND);
     };
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+
+    let limiter = peer_limiter(state.upload_limiter, peer, state.throttle_lan);
+    let chunk_size = pace_chunk_bytes(limiter.as_ref().map(|l| l.bytes_per_sec()));
+    let raw = ReaderStream::with_capacity(file, chunk_size);
+    let paced = paced_body(raw, limiter);
+
     Ok((
         StatusCode::OK,
         [(header::CONTENT_LENGTH, len.to_string())],
-        Body::from_stream(stream),
+        Body::from_stream(paced),
     ))
 }
 
@@ -142,9 +270,11 @@ pub async fn get_chunk_manifest(
 }
 
 /// Uploads one verified chunk of a resumable blob upload.
+/// Server download cap (peer->server) is applied by pacing reads/accounting on receipt.
 pub async fn upload_chunk(
-    State(broker): State<Arc<BrokerStore>>,
+    State(state): State<ServerState>,
     Path((hash, index)): Path<(String, String)>,
+    peer: PeerAddr,
     body: Bytes,
 ) -> StatusCode {
     if !is_valid_sha256_hex(&hash) {
@@ -153,7 +283,9 @@ pub async fn upload_chunk(
     let Ok(index) = index.parse::<usize>() else {
         return StatusCode::BAD_REQUEST;
     };
-    match broker.store_chunk(&hash, index, &body) {
+    let limiter = peer_limiter(state.download_limiter, peer, state.throttle_lan);
+    pace_received(&body, limiter).await;
+    match state.broker.store_chunk(&hash, index, &body) {
         Ok(()) => StatusCode::CREATED,
         Err(e) => map_store_error(e),
     }
@@ -161,16 +293,21 @@ pub async fn upload_chunk(
 
 /// Downloads and verifies a single chunk from a pending or published blob.
 pub async fn download_chunk(
-    State(broker): State<Arc<BrokerStore>>,
+    State(state): State<ServerState>,
     Path((hash, index)): Path<(String, String)>,
+    peer: PeerAddr,
 ) -> Result<Vec<u8>, StatusCode> {
     let Ok(index) = index.parse::<usize>() else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    broker
+    let bytes = state
+        .broker
         .read_chunk(&hash, index)
         .map_err(map_store_error)?
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let limiter = peer_limiter(state.upload_limiter, peer, state.throttle_lan);
+    pace_received(&Bytes::from(bytes.clone()), limiter).await;
+    Ok(bytes)
 }
 
 /// Returns upload completion state and the indices of chunks already received.
@@ -245,5 +382,40 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn paced_body_splits_large_reads_into_small_chunks() {
+        use crate::net::rate_limit::{DEFAULT_PACE_CHUNK_BYTES, pace_chunk_bytes};
+
+        let limiter = RateLimiter::from_kbps(1024).unwrap();
+        let data = vec![0x5Au8; DEFAULT_PACE_CHUNK_BYTES * 2 + 17];
+        let raw =
+            futures::stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from(data.clone()))]);
+        let chunks: Vec<Bytes> = paced_body(raw, Some(limiter.clone()))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.len() <= pace_chunk_bytes(Some(limiter.bytes_per_sec())))
+        );
+        assert_eq!(chunks.concat(), data);
+    }
+
+    #[test]
+    fn peer_limiter_exempts_lan_unless_throttle_lan_is_enabled() {
+        let limiter = RateLimiter::from_kbps(512);
+        let lan = PeerAddr(Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5))));
+        let wan = PeerAddr(Some(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+
+        assert!(peer_limiter(limiter.clone(), lan, false).is_none());
+        assert!(peer_limiter(limiter.clone(), lan, true).is_some());
+        assert!(peer_limiter(limiter.clone(), wan, false).is_some());
+        assert!(peer_limiter(None, wan, true).is_none());
     }
 }

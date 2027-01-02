@@ -44,10 +44,19 @@ impl TestBroker {
 
         let state = ServerState {
             broker: Arc::clone(&store),
+            upload_limiter: None,
+            download_limiter: None,
+            throttle_lan: false,
         };
         let app = setup_routes_with_state(state);
 
-        let broker_task = tokio::spawn(serve_broker(proto_listener, Arc::clone(&store)));
+        let broker_task = tokio::spawn(serve_broker(
+            proto_listener,
+            Arc::clone(&store),
+            None,
+            None,
+            false,
+        ));
         let http_task = tokio::spawn(async move {
             let _ = axum::serve(http_listener, app).await;
         });

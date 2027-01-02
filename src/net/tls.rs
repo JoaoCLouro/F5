@@ -6,6 +6,7 @@
 
 use crate::error::SyncerError;
 use axum::Router;
+use hyper::service::Service as _;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
@@ -184,8 +185,9 @@ fn write_private_key(path: &Path, data: &[u8]) -> Result<(), SyncerError> {
 /// Serves an Axum `Router` (including HTTP/1.1 blob endpoints and WebSocket `/ws` upgrades)
 /// over TLS 1.3 on a single TCP listener.
 pub async fn serve_axum_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor) {
+    // Router is cloned per connection; peer_addr is injected as ConnectInfo for LAN/WAN classification.
     loop {
-        let (stream, _addr) = match listener.accept().await {
+        let (stream, peer_addr) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("TLS accept error: {e}");
@@ -205,7 +207,14 @@ pub async fn serve_axum_tls(listener: TcpListener, app: Router, acceptor: TlsAcc
                 }
             };
             let io = TokioIo::new(tls_stream);
-            let service = TowerToHyperService::new(app);
+            let router = TowerToHyperService::new(app);
+            let service = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut()
+                        .insert(axum::extract::ConnectInfo(peer_addr));
+                    router.call(req)
+                },
+            );
             if let Err(e) = AutoBuilder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(io, service)
                 .await

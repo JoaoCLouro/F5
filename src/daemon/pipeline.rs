@@ -291,9 +291,12 @@ mod tests {
         let http_addr = http_l.local_addr().unwrap().to_string();
         let state = ServerState {
             broker: Arc::clone(&store),
+            upload_limiter: None,
+            download_limiter: None,
+            throttle_lan: false,
         };
         let app = setup_routes_with_state(state);
-        let b = tokio::spawn(serve_broker(proto_l, store));
+        let b = tokio::spawn(serve_broker(proto_l, store, None, None, false));
         let h = tokio::spawn(async move {
             let _ = axum::serve(http_l, app).await;
         });
