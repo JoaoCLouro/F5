@@ -632,7 +632,16 @@ async fn send_http_request(
     stream.flush().await.unwrap();
 
     let mut raw = Vec::with_capacity(512);
-    stream.read_to_end(&mut raw).await.unwrap();
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        // On macOS, closing a connection with an unconsumed request body (e.g. a 404
+        // reply to a POST with `Content-Length: 1`) can surface as ECONNRESET after
+        // the full response has already been delivered. Keep any complete response.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::ConnectionReset
+                && raw.windows(4).any(|w| w == b"\r\n\r\n") => {}
+        Err(e) => panic!("failed to read HTTP response: {e}"),
+    }
 
     let header_end = raw
         .windows(4)
@@ -914,7 +923,7 @@ async fn server_init_starts_broker_http_surface_only() {
         "/send",
         "/protocol/info",
     ] {
-        let (status, _) = send_http_request(server_addr, "POST", path, b"x").await;
+        let (status, _) = send_http_request(server_addr, "POST", path, &[]).await;
         assert!(
             status == 404 || status == 405,
             "expected legacy endpoint {path} to be gone, got {status}"
@@ -1174,7 +1183,7 @@ async fn shared_toml_preserves_client_user_hash_without_legacy_registration() {
     assert_eq!(second.client.port, Some(client_port));
 
     // Legacy registration endpoint is gone.
-    let (status, _) = send_http_request(server_addr, "POST", "/clients", b"x").await;
+    let (status, _) = send_http_request(server_addr, "POST", "/clients", &[]).await;
     assert!(status == 404 || status == 405);
 
     assert_cmd::cargo::cargo_bin_cmd!("f5")
